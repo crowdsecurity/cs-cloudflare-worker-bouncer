@@ -5,9 +5,10 @@
  */
 
 import logger from './utils/logger.js';
-import { needWarmUp, markAsWarmed } from './core/decision-fetcher.js';
+import { needWarmUp, markAsWarmed, fetchDecisionsStream } from './core/decision-fetcher.js';
 import { runScheduledSync } from './core/sync-runner.js';
 import { filterIpListScopes } from './core/ip-list-processor.js';
+import { diffIpList } from './core/ip-list-reconciler.js';
 import {
 	listManagedIpLists,
 	getListItems,
@@ -18,6 +19,10 @@ import {
 	setIpListBackoff,
 	setIpListBackoffHours,
 	clearIpListBackoff,
+	incrementWarmedSyncFailCount,
+	resetWarmedSyncFailCount,
+	isManualResyncRequested,
+	clearManualResyncRequest,
 	MAX_ITEMS_PER_LIST,
 	CloudflareApiError,
 	requestCounts,
@@ -106,6 +111,10 @@ async function syncToIpListStartup(env, decisions) {
 	} catch (e) {
 		return handleIpListError(env, e, 'replacing the IP list on startup');
 	} finally {
+		// A startup cycle is a fresh start regardless of outcome — any
+		// consecutive-warmed-failure streak it may be recovering from no
+		// longer applies either way.
+		await resetWarmedSyncFailCount(env.CROWDSECCFBOUNCERNS);
 		// Win or lose, pace the next IP-list action 25h out — a failed
 		// startup leaves WARMED_UP false, so it just retries as a startup
 		// again once the pause clears.
@@ -153,7 +162,7 @@ async function syncToIpListWarmed(env, decisions) {
 			try {
 				itemIdByIp = await getListItems(env.CF_ACCOUNT_ID, env.CF_API_TOKEN, list.id);
 			} catch (e) {
-				return handleIpListError(env, e, `reading current items of list ${list.name} before removals`);
+				return handleIpListError(env, e, `reading current items of list ${list.name} before removals`, { countsAsWarmedFailure: true });
 			}
 		}
 		const itemIdsToRemove = deletedIps.map((ip) => itemIdByIp.get(ip)).filter((id) => id !== undefined);
@@ -221,10 +230,11 @@ async function syncToIpListWarmed(env, decisions) {
 				remainingAdds,
 				remainingRemoves,
 			});
-			return handleIpListError(env, e, `updating IP list ${list.name} (add/remove)`);
+			return handleIpListError(env, e, `updating IP list ${list.name} (add/remove)`, { countsAsWarmedFailure: true });
 		}
 
 		await clearIpListBackoff(env.CROWDSECCFBOUNCERNS);
+		await resetWarmedSyncFailCount(env.CROWDSECCFBOUNCERNS);
 		logger.info(`IP list ${list.name} updated successfully`, { list: list.name, added: addedCount, removed: removedCount });
 		return true;
 	} finally {
@@ -277,15 +287,107 @@ async function runTestModeSync(env, decisions) {
 }
 
 /**
+ * Manual resync: triggered by an operator setting SYNC_ON_NEXT_TRIGGER=true
+ * in KV. Does its own full LAPI startup pull, reads the managed list's
+ * current membership, diffs the two, and applies the result for real via
+ * plain add/remove (never a full-replace PUT) — unlike syncToIpListStartup,
+ * this only touches what's actually different. One-off: the caller clears
+ * SYNC_ON_NEXT_TRIGGER right away regardless of outcome, so this never
+ * retries on its own — the operator has to ask again.
+ * @param {import('./types.js').CrowdSecEnv} env
+ * @returns {Promise<boolean>}
+ */
+async function runManualResync(env) {
+	logger.info('Starting manual IP list resync (operator-triggered diff)...');
+	resetRequestCounts();
+
+	const prefix = env.IP_LIST_PREFIX || DEFAULT_IP_LIST_PREFIX;
+	const maxItemsPerList = env.IP_LIST_MAX_ITEMS_PER_LIST ? parseInt(env.IP_LIST_MAX_ITEMS_PER_LIST, 10) : MAX_ITEMS_PER_LIST;
+
+	try {
+		const list = await resolveManagedList(env, prefix);
+		if (!list) {
+			logger.error(`Manual resync: no IP List found with prefix "${prefix}"; nothing to do`);
+			return false;
+		}
+
+		const currentItems = await getListItems(env.CF_ACCOUNT_ID, env.CF_API_TOKEN, list.id);
+
+		const lapiUrl = env.LAPI_URL.replace(/\/$/, '');
+		const decisions = await fetchDecisionsStream(lapiUrl, env.LAPI_KEY, { startup: true });
+		const desiredIps = [...new Set(filterIpListScopes(decisions.new).map((d) => d.value))];
+
+		const { toAdd: allToAdd, toRemove } = diffIpList(desiredIps, currentItems);
+
+		// Same cap as the other sync paths: never push the real list over
+		// maxItemsPerList. Anything clamped off simply isn't added this run.
+		const sizeAfterRemoves = Math.max(0, currentItems.size - toRemove.length);
+		const available = Math.max(0, maxItemsPerList - sizeAfterRemoves);
+		let toAdd = allToAdd;
+		if (toAdd.length > available) {
+			const droppedCount = toAdd.length - available;
+			logger.error(
+				`Manual resync: list ${list.name} has no room for ${droppedCount} of ${toAdd.length} IP(s) to add (maxItemsPerList=${maxItemsPerList}); they will NOT be added this run`,
+				{ list: list.name, planned: toAdd.length, available, dropped: droppedCount }
+			);
+			toAdd = toAdd.slice(0, available);
+		}
+
+		logger.info(`Manual resync: applying diff for list ${list.name}...`, {
+			list: list.name,
+			currentItems: currentItems.size,
+			desiredIps: desiredIps.length,
+			toAdd: toAdd.length,
+			toRemove: toRemove.length,
+		});
+
+		let addedCount = 0;
+		let removedCount = 0;
+		try {
+			await addListItems(env.CF_ACCOUNT_ID, env.CF_API_TOKEN, list.id, toAdd);
+			addedCount = toAdd.length;
+			await removeListItems(env.CF_ACCOUNT_ID, env.CF_API_TOKEN, list.id, toRemove);
+			removedCount = toRemove.length;
+		} catch (e) {
+			const remainingAdds = toAdd.length - addedCount;
+			const remainingRemoves = toRemove.length - removedCount;
+			logger.error(`Manual resync: failed partway through updating list ${list.name}; ${remainingAdds} add(s) and ${remainingRemoves} removal(s) did not complete`, {
+				list: list.name,
+				added: addedCount,
+				removed: removedCount,
+				remainingAdds,
+				remainingRemoves,
+			});
+			return handleIpListError(env, e, `manual resync of list ${list.name} (add/remove)`);
+		}
+
+		await clearIpListBackoff(env.CROWDSECCFBOUNCERNS);
+		await resetWarmedSyncFailCount(env.CROWDSECCFBOUNCERNS);
+		logger.info(`Manual resync of list ${list.name} completed successfully`, { list: list.name, added: addedCount, removed: removedCount });
+		return true;
+	} catch (e) {
+		return handleIpListError(env, e, 'manual resync (reading list or pulling LAPI)');
+	} finally {
+		logger.info('Manual resync request tally', {
+			cloudflareApiRequests: requestCounts.cloudflareApi,
+			cloudflareApiByEndpoint: { ...requestCounts.cloudflareApiByEndpoint },
+		});
+	}
+}
+
+/**
  * Shared handling for a failed IP list mutation: distinguish a rate limit
  * (which we can back off for a known duration) from anything else (which we
  * can't reliably identify, so we just stop and retry next tick).
  * @param {import('./types.js').CrowdSecEnv} env
  * @param {unknown} e
  * @param {string} what - human-readable description of the failed operation
+ * @param {{ countsAsWarmedFailure?: boolean }} [options] - set
+ *   countsAsWarmedFailure when this failure happened inside a warmed-tick
+ *   sync, so it's tallied in WARMED_SYNC_FAIL_COUNT for operators to monitor
  * @returns {Promise<false>}
  */
-async function handleIpListError(env, e, what) {
+async function handleIpListError(env, e, what, options = {}) {
 	if (e instanceof CloudflareApiError && e.status === 429 && e.retryAfterSeconds !== undefined) {
 		logger.warn(`Rate limited ${what}; backing off`, { retryAfterSeconds: e.retryAfterSeconds });
 		await setIpListBackoff(env.CROWDSECCFBOUNCERNS, e.retryAfterSeconds);
@@ -300,6 +402,10 @@ async function handleIpListError(env, e, what) {
 			body: e instanceof CloudflareApiError ? e.body : undefined,
 		});
 	}
+	if (options.countsAsWarmedFailure) {
+		const failCount = await incrementWarmedSyncFailCount(env.CROWDSECCFBOUNCERNS);
+		logger.warn(`Warmed sync has now failed ${failCount} consecutive time(s)`, { failCount });
+	}
 	return false;
 }
 
@@ -311,9 +417,21 @@ async function handleIpListError(env, e, what) {
 async function scheduled(event, env, _ctx) {
 	// TEST_MODE only PUT 10 IPs to test rate limiting
 	const testModeEnabled = env.TEST_MODE === 'true';
+	// Captured once per tick by shouldSkip (the first hook called) and read
+	// again by runSync — an operator-requested manual resync takes over the
+	// whole tick, bypassing both the normal startup/warmed choice and the
+	// backoff skip below (an explicit ask to act now, regardless of a stale
+	// post-startup pacing window).
+	let manualResyncRequested = false;
 
 	await runScheduledSync(event, env, {
 		shouldSkip: async (env) => {
+			manualResyncRequested = await isManualResyncRequested(env.CROWDSECCFBOUNCERNS);
+			if (manualResyncRequested) {
+				logger.info('Manual resync requested (SYNC_ON_NEXT_TRIGGER); running it now regardless of any backoff');
+				return false;
+			}
+
 			const ipListBackoffUntil = await getIpListBackoffUntil(env.CROWDSECCFBOUNCERNS);
 			if (ipListBackoffUntil && ipListBackoffUntil > new Date()) {
 				logger.warn('Waiting out a previous rate limit or post-startup pause; doing nothing this tick', {
@@ -325,6 +443,10 @@ async function scheduled(event, env, _ctx) {
 		},
 		needStartUpFetch: async (env) => {
 			if (testModeEnabled) return true;
+			// A manual resync does its own independent LAPI pull (it needs
+			// startup:true regardless), so the tick's own shared pull doesn't
+			// need to be a startup pull too.
+			if (manualResyncRequested) return false;
 			return needWarmUp(env.CROWDSECCFBOUNCERNS);
 		},
 		onResetRequested: async () => {
@@ -334,10 +456,18 @@ async function scheduled(event, env, _ctx) {
 			logger.info('RESET requested: next IP list tick will be a full startup pull (PUT replaces the list outright)');
 		},
 		runSync: async (env, decisions, needStartUpFetch) => {
-			if (testModeEnabled) {
-				return runTestModeSync(env, decisions);
+			// Clear the request right away, win or lose, so a failed resync
+			// never gets silently retried every tick — the operator has to
+			// ask again.
+			if (manualResyncRequested) {
+				await clearManualResyncRequest(env.CROWDSECCFBOUNCERNS);
 			}
-			return needStartUpFetch ? syncToIpListStartup(env, decisions) : syncToIpListWarmed(env, decisions);
+
+			return manualResyncRequested
+				? await runManualResync(env)
+				: testModeEnabled
+					? await runTestModeSync(env, decisions)
+					: await (needStartUpFetch ? syncToIpListStartup(env, decisions) : syncToIpListWarmed(env, decisions));
 		},
 	});
 }

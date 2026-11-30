@@ -52,6 +52,8 @@ async function trackedFetch(endpoint, url, init) {
 }
 
 const BACKOFF_IPLIST_UNTIL_KEY = 'BACKOFF_IPLIST_UNTIL';
+const WARMED_SYNC_FAIL_COUNT_KEY = 'WARMED_SYNC_FAIL_COUNT';
+const SYNC_ON_NEXT_TRIGGER_KEY = 'SYNC_ON_NEXT_TRIGGER';
 // Operator-chosen ceiling for a single custom list (Cloudflare's large IP
 // Lists have no fixed per-list item cap; this just bounds how full we pack
 // one before refusing to add more).
@@ -397,6 +399,53 @@ export async function setIpListBackoffHours(kvNamespace, hours) {
  */
 export async function clearIpListBackoff(kvNamespace) {
 	await kvNamespace.delete(BACKOFF_IPLIST_UNTIL_KEY);
+}
+
+/**
+ * Increment the consecutive-failure counter for syncToIpListWarmed, so an
+ * operator watching KV can see how many warmed ticks in a row have failed
+ * and decide whether to intervene (e.g. set SYNC_ON_NEXT_TRIGGER).
+ * @param {KVNamespace} kvNamespace
+ * @returns {Promise<number>} the counter's new value
+ */
+export async function incrementWarmedSyncFailCount(kvNamespace) {
+	const current = parseInt((await kvNamespace.get(WARMED_SYNC_FAIL_COUNT_KEY)) || '0', 10);
+	const next = (Number.isNaN(current) ? 0 : current) + 1;
+	await kvNamespace.put(WARMED_SYNC_FAIL_COUNT_KEY, String(next));
+	return next;
+}
+
+/**
+ * Reset the consecutive-failure counter for syncToIpListWarmed — on a
+ * successful warmed sync, or at the start of a new startup cycle (win or
+ * lose: a startup tick is a fresh start regardless of the previous warmed
+ * failures it may be recovering from).
+ * @param {KVNamespace} kvNamespace
+ */
+export async function resetWarmedSyncFailCount(kvNamespace) {
+	await kvNamespace.delete(WARMED_SYNC_FAIL_COUNT_KEY);
+}
+
+/**
+ * Check whether an operator has requested a one-off manual resync (read the
+ * current list, diff against a full LAPI pull, apply add/remove for real)
+ * on the next tick, via the SYNC_ON_NEXT_TRIGGER KV key.
+ * @param {KVNamespace} kvNamespace
+ * @returns {Promise<boolean>}
+ */
+export async function isManualResyncRequested(kvNamespace) {
+	const value = await kvNamespace.get(SYNC_ON_NEXT_TRIGGER_KEY);
+	return value === 'true';
+}
+
+/**
+ * Clear the manual resync request. MUST be called as soon as a tick has
+ * read/acted on it — win or lose — so a failed resync never gets retried in
+ * a tight loop every 5 minutes without the operator asking again.
+ * @param {KVNamespace} kvNamespace
+ */
+export async function clearManualResyncRequest(kvNamespace) {
+	await kvNamespace.put(SYNC_ON_NEXT_TRIGGER_KEY, 'false');
 }
 
 export { MAX_ITEMS_PER_LIST };

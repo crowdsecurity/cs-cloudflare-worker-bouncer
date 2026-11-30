@@ -44,3 +44,5 @@ pkg/cloudflare/*.csv
 
 # Dev
 dev/
+
+*.csv

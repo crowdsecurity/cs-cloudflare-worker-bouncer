@@ -107,7 +107,7 @@ async function fetchAllListItemsLive(accountId, apiToken, listId) {
 	let cursor = null;
 	do {
 		const url = new URL(`https://api.cloudflare.com/client/v4/accounts/${accountId}/rules/lists/${listId}/items`);
-		url.searchParams.set('per_page', '1000');
+		url.searchParams.set('per_page', '500');
 		if (cursor) url.searchParams.set('cursor', cursor);
 
 		const response = await fetch(url, {
@@ -121,7 +121,9 @@ async function fetchAllListItemsLive(accountId, apiToken, listId) {
 		for (const item of data.result || []) {
 			items.set(item.ip, item.id);
 		}
-		cursor = data.result_info?.cursor || null;
+		// Cloudflare documents this as result_info.cursors.after; keep
+		// checking the older/undocumented result_info.cursor shape too.
+		cursor = data.result_info?.cursors?.after || data.result_info?.cursor || null;
 	} while (cursor);
 	return items;
 }
