@@ -1007,8 +1007,8 @@ func TestDeployDecisionsSyncWorker_DefaultsToKV(t *testing.T) {
 		t.Fatal("UploadWorker was not called")
 	}
 
-	if _, ok := mock.uploadWorkerCall.Bindings["IP_LIST_PREFIX"]; ok {
-		t.Error("IP_LIST_PREFIX binding should be absent when SyncToListNotKV is false")
+	if _, ok := mock.uploadWorkerCall.Bindings["IP_LIST_NAME"]; ok {
+		t.Error("IP_LIST_NAME binding should be absent when SyncToListNotKV is false")
 	}
 	if _, ok := mock.uploadWorkerCall.Bindings["CF_KV_NAMESPACE_ID"]; !ok {
 		t.Error("CF_KV_NAMESPACE_ID binding should be present when SyncToListNotKV is false")
@@ -1026,7 +1026,7 @@ func TestDeployDecisionsSyncWorker_IPListsEnabled(t *testing.T) {
 	syncCfg := cfg.DecisionsSyncWorkerConfig{
 		Cron:            "*/5 * * * *",
 		SyncToListNotKV: true,
-		IPListPrefix:    "crowdsec_",
+		IPListName:      "crowdsec_prod",
 	}
 
 	if err := m.DeployDecisionsSyncWorker(cfg.CrowdSecConfig{}, syncCfg); err != nil {
@@ -1037,8 +1037,8 @@ func TestDeployDecisionsSyncWorker_IPListsEnabled(t *testing.T) {
 		t.Fatal("UploadWorker was not called")
 	}
 
-	if got := plainTextBinding(t, mock.uploadWorkerCall, "IP_LIST_PREFIX"); got != "crowdsec_" {
-		t.Errorf("IP_LIST_PREFIX = %q, want %q", got, "crowdsec_")
+	if got := plainTextBinding(t, mock.uploadWorkerCall, "IP_LIST_NAME"); got != "crowdsec_prod" {
+		t.Errorf("IP_LIST_NAME = %q, want %q", got, "crowdsec_prod")
 	}
 	if _, ok := mock.uploadWorkerCall.Bindings["CF_KV_NAMESPACE_ID"]; ok {
 		t.Error("CF_KV_NAMESPACE_ID binding should be absent when SyncToListNotKV is true")

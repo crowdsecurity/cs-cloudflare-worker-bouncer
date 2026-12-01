@@ -19,7 +19,7 @@ import logger from '../utils/logger.js';
 export const requestCounts = {
 	cloudflareApi: 0,
 	cloudflareApiByEndpoint: {
-		listManagedIpLists: 0,
+		findIpListByName: 0,
 		addListItems: 0,
 		removeListItems: 0,
 		replaceListItems: 0,
@@ -102,34 +102,32 @@ function buildApiHeaders(apiToken) {
 }
 
 /**
- * Discover the IP Lists this worker is allowed to manage: every custom list
- * whose name starts with the configured prefix. Lists are sorted by name so
- * pack-to-full placement (list 1 first) is stable across runs. Includes each
- * list's num_items straight from this same response — Cloudflare's own
- * count of its current membership — so callers can log/compare it without an
- * extra request.
+ * Find the single IP List this worker manages, by its exact name. Includes
+ * num_items straight from this same response — Cloudflare's own count of its
+ * current membership — so callers can log/compare it without an extra
+ * request.
  * @param {string} accountId
  * @param {string} apiToken
- * @param {string} prefix
- * @returns {Promise<{id: string, name: string, numItems: number}[]>}
+ * @param {string} name
+ * @returns {Promise<{id: string, name: string, numItems: number} | null>}
  */
-export async function listManagedIpLists(accountId, apiToken, prefix) {
+export async function findIpListByName(accountId, apiToken, name) {
 	const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/rules/lists`;
-	const response = await trackedFetch('listManagedIpLists', url, { method: 'GET', headers: buildApiHeaders(apiToken) });
+	const response = await trackedFetch('findIpListByName', url, { method: 'GET', headers: buildApiHeaders(apiToken) });
 
 	if (!response.ok) {
 		await throwApiError('Failed to list IP Lists', response);
 	}
 
 	const data = await response.json();
-	const lists = (data.result || [])
-		.filter((list) => list.kind === 'ip' && list.name.startsWith(prefix))
-		.map((list) => ({ id: list.id, name: list.name, numItems: list.num_items ?? 0 }))
-		.sort((a, b) => a.name.localeCompare(b.name));
+	const list = (data.result || []).find((l) => l.kind === 'ip' && l.name === name);
 
-	logger.debug(`Discovered ${lists.length} managed IP list(s) with prefix "${prefix}"`);
+	if (!list) {
+		logger.debug(`IP list "${name}" not found`);
+		return null;
+	}
 
-	return lists;
+	return { id: list.id, name: list.name, numItems: list.num_items ?? 0 };
 }
 
 /**

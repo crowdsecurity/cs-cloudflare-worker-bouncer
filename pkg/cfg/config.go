@@ -147,17 +147,13 @@ type DecisionsSyncWorkerConfig struct {
 	// externally; this only manages list membership.
 	SyncToListNotKV bool `yaml:"sync_to_list_not_kv,omitempty"`
 
-	// IPListPrefix is the name prefix used to discover which Cloudflare IP
-	// List this worker is allowed to manage. Only used when SyncToListNotKV
-	// is true.
-	IPListPrefix string `yaml:"ip_list_prefix,omitempty"`
+	// IPListName is the full name of the single Cloudflare IP List this
+	// worker manages. Required when SyncToListNotKV is true; the list must
+	// already exist — this worker never creates it.
+	IPListName string `yaml:"ip_list_name,omitempty"`
 }
 
-func (d *DecisionsSyncWorkerConfig) setDefaults() {
-	if d.IPListPrefix == "" {
-		d.IPListPrefix = "crowdsec_"
-	}
-}
+func (d *DecisionsSyncWorkerConfig) setDefaults() {}
 
 type CloudflareConfig struct {
 	Worker              CloudflareWorkerCreateParams `yaml:"worker"`
@@ -272,6 +268,10 @@ func NewConfig(reader io.Reader) (*BouncerConfig, error) {
 	}
 	config.CloudflareConfig.Worker.setDefaults()              // set defaults for worker
 	config.CloudflareConfig.DecisionsSyncWorker.setDefaults() // set defaults for decisions sync worker
+
+	if config.CloudflareConfig.DecisionsSyncWorker.SyncToListNotKV && config.CloudflareConfig.DecisionsSyncWorker.IPListName == "" {
+		return nil, fmt.Errorf("decisions_sync_worker.ip_list_name is required when sync_to_list_not_kv is true")
+	}
 
 	if !validAnalyticsDataset.MatchString(config.CloudflareConfig.Worker.AnalyticsDataset) {
 		return nil, fmt.Errorf("invalid analytics_dataset %q: must match %s", config.CloudflareConfig.Worker.AnalyticsDataset, validAnalyticsDataset.String())

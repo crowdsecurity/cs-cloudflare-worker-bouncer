@@ -10,7 +10,7 @@ import { runScheduledSync } from './core/sync-runner.js';
 import { filterIpListScopes } from './core/ip-list-processor.js';
 import { diffIpList } from './core/ip-list-reconciler.js';
 import {
-	listManagedIpLists,
+	findIpListByName,
 	getListItems,
 	addListItems,
 	removeListItems,
@@ -29,33 +29,19 @@ import {
 	resetRequestCounts,
 } from './adapters/cloudflare-ip-lists.js';
 
-const DEFAULT_IP_LIST_PREFIX = 'cs_';
-const TEST_MODE_LIST_NAME = 'cs_00';
-const TEST_MODE_IP_COUNT = 10;
 // After every startup (full-replace) tick, wait this long before the next
 // pull or any other IP-list action — win or lose, so a failing startup
 // (list lookup or PUT) can't be retried in a tight loop either.
 const IP_LIST_STARTUP_BACKOFF_HOURS = 25;
 
 /**
- * Resolve the single IP list this worker manages (by IP_LIST_PREFIX),
- * warning if more than one list matches.
+ * Resolve the single IP list this worker manages, by its exact IP_LIST_NAME.
  * @param {import('./types.js').CrowdSecEnv} env
- * @param {string} prefix
+ * @param {string} name
  * @returns {Promise<{id: string, name: string, numItems: number} | null>}
  */
-async function resolveManagedList(env, prefix) {
-	const lists = await listManagedIpLists(env.CF_ACCOUNT_ID, env.CF_API_TOKEN, prefix);
-	if (lists.length === 0) {
-		return null;
-	}
-	if (lists.length > 1) {
-		logger.warn(
-			`IP-list mode manages exactly one list but found ${lists.length} matching prefix "${prefix}"; using the first (name-sorted) and leaving the rest untouched`,
-			{ lists: lists.map((l) => l.name) }
-		);
-	}
-	return lists[0];
+async function resolveManagedList(env, name) {
+	return findIpListByName(env.CF_ACCOUNT_ID, env.CF_API_TOKEN, name);
 }
 
 /**
@@ -72,7 +58,7 @@ async function syncToIpListStartup(env, decisions) {
 	logger.info('Starting IP list sync (startup: full replace)...');
 	resetRequestCounts();
 
-	const prefix = env.IP_LIST_PREFIX || DEFAULT_IP_LIST_PREFIX;
+	const listName = env.IP_LIST_NAME;
 	const maxItemsPerList = env.IP_LIST_MAX_ITEMS_PER_LIST ? parseInt(env.IP_LIST_MAX_ITEMS_PER_LIST, 10) : MAX_ITEMS_PER_LIST;
 
 	try {
@@ -81,9 +67,9 @@ async function syncToIpListStartup(env, decisions) {
 		// truncation count for no reason.
 		const allIps = [...new Set(filterIpListScopes(decisions.new).map((d) => d.value))];
 
-		const list = await resolveManagedList(env, prefix);
+		const list = await resolveManagedList(env, listName);
 		if (!list) {
-			logger.error(`No IP List found with prefix "${prefix}"; pausing ${IP_LIST_STARTUP_BACKOFF_HOURS}h before retrying`);
+			logger.error(`No IP List named "${listName}" found; pausing ${IP_LIST_STARTUP_BACKOFF_HOURS}h before retrying`);
 			await setIpListBackoffHours(env.CROWDSECCFBOUNCERNS, IP_LIST_STARTUP_BACKOFF_HOURS);
 			return false;
 		}
@@ -139,7 +125,7 @@ async function syncToIpListWarmed(env, decisions) {
 	logger.info('Starting IP list sync (warmed: add/remove)...');
 	resetRequestCounts();
 
-	const prefix = env.IP_LIST_PREFIX || DEFAULT_IP_LIST_PREFIX;
+	const listName = env.IP_LIST_NAME;
 	const maxItemsPerList = env.IP_LIST_MAX_ITEMS_PER_LIST ? parseInt(env.IP_LIST_MAX_ITEMS_PER_LIST, 10) : MAX_ITEMS_PER_LIST;
 
 	const newIps = [...new Set(filterIpListScopes(decisions.new).map((d) => d.value))];
@@ -151,9 +137,9 @@ async function syncToIpListWarmed(env, decisions) {
 	}
 
 	try {
-		const list = await resolveManagedList(env, prefix);
+		const list = await resolveManagedList(env, listName);
 		if (!list) {
-			logger.warn(`No IP List found with prefix "${prefix}"; skipping this tick (${newIps.length} add(s), ${deletedIps.length} removal(s) not applied)`);
+			logger.warn(`No IP List named "${listName}" found; skipping this tick (${newIps.length} add(s), ${deletedIps.length} removal(s) not applied)`);
 			return true;
 		}
 
@@ -246,47 +232,6 @@ async function syncToIpListWarmed(env, decisions) {
 }
 
 /**
- * Test mode: pulls the full decision set (startup=true, done by the caller)
- * and PUTs only the first TEST_MODE_IP_COUNT ip/range-scoped IPs into the
- * fixed TEST_MODE_LIST_NAME list, bypassing the normal startup/warmed sync.
- * For poking a known-small, known list to sanity check credentials/API
- * access without touching real traffic-facing lists.
- * @param {import('./types.js').CrowdSecEnv} env
- * @param {import('./types.js').DecisionStreamResponse} decisions
- * @returns {Promise<boolean>}
- */
-async function runTestModeSync(env, decisions) {
-	logger.info(`Starting test mode sync: PUTting up to ${TEST_MODE_IP_COUNT} IP(s) into ${TEST_MODE_LIST_NAME}...`);
-	resetRequestCounts();
-
-	try {
-		const ips = [...new Set(filterIpListScopes(decisions.new).map((d) => d.value))].slice(0, TEST_MODE_IP_COUNT);
-
-		const lists = await listManagedIpLists(env.CF_ACCOUNT_ID, env.CF_API_TOKEN, TEST_MODE_LIST_NAME);
-		const list = lists.find((l) => l.name === TEST_MODE_LIST_NAME);
-		if (!list) {
-			logger.error(`Test mode list "${TEST_MODE_LIST_NAME}" not found; create it manually first`);
-			return false;
-		}
-
-		await replaceListItems(env.CF_ACCOUNT_ID, env.CF_API_TOKEN, list.id, ips);
-		logger.info(`Test mode: successfully put ${ips.length} IP(s) into ${TEST_MODE_LIST_NAME}`, {
-			list: TEST_MODE_LIST_NAME,
-			count: ips.length,
-			ips,
-		});
-		return true;
-	} catch (e) {
-		return handleIpListError(env, e, `test mode PUT into ${TEST_MODE_LIST_NAME}`);
-	} finally {
-		logger.info('Test mode sync request tally', {
-			cloudflareApiRequests: requestCounts.cloudflareApi,
-			cloudflareApiByEndpoint: { ...requestCounts.cloudflareApiByEndpoint },
-		});
-	}
-}
-
-/**
  * Manual resync: triggered by an operator setting SYNC_ON_NEXT_TRIGGER=true
  * in KV. Does its own full LAPI startup pull, reads the managed list's
  * current membership, diffs the two, and applies the result for real via
@@ -301,13 +246,13 @@ async function runManualResync(env) {
 	logger.info('Starting manual IP list resync (operator-triggered diff)...');
 	resetRequestCounts();
 
-	const prefix = env.IP_LIST_PREFIX || DEFAULT_IP_LIST_PREFIX;
+	const listName = env.IP_LIST_NAME;
 	const maxItemsPerList = env.IP_LIST_MAX_ITEMS_PER_LIST ? parseInt(env.IP_LIST_MAX_ITEMS_PER_LIST, 10) : MAX_ITEMS_PER_LIST;
 
 	try {
-		const list = await resolveManagedList(env, prefix);
+		const list = await resolveManagedList(env, listName);
 		if (!list) {
-			logger.error(`Manual resync: no IP List found with prefix "${prefix}"; nothing to do`);
+			logger.error(`Manual resync: no IP List named "${listName}" found; nothing to do`);
 			return false;
 		}
 
@@ -415,23 +360,13 @@ async function handleIpListError(env, e, what, options = {}) {
  * @param {ExecutionContext} _ctx
  */
 async function scheduled(event, env, _ctx) {
-	// TEST_MODE only PUT 10 IPs to test rate limiting
-	const testModeEnabled = env.TEST_MODE === 'true';
 	// Captured once per tick by shouldSkip (the first hook called) and read
-	// again by runSync — an operator-requested manual resync takes over the
-	// whole tick, bypassing both the normal startup/warmed choice and the
-	// backoff skip below (an explicit ask to act now, regardless of a stale
-	// post-startup pacing window).
+	// again by runSync.
 	let manualResyncRequested = false;
 
 	await runScheduledSync(event, env, {
 		shouldSkip: async (env) => {
-			manualResyncRequested = await isManualResyncRequested(env.CROWDSECCFBOUNCERNS);
-			if (manualResyncRequested) {
-				logger.info('Manual resync requested (SYNC_ON_NEXT_TRIGGER); running it now regardless of any backoff');
-				return false;
-			}
-
+			// Backoff has max priority
 			const ipListBackoffUntil = await getIpListBackoffUntil(env.CROWDSECCFBOUNCERNS);
 			if (ipListBackoffUntil && ipListBackoffUntil > new Date()) {
 				logger.warn('Waiting out a previous rate limit or post-startup pause; doing nothing this tick', {
@@ -439,35 +374,31 @@ async function scheduled(event, env, _ctx) {
 				});
 				return true;
 			}
+
+			manualResyncRequested = await isManualResyncRequested(env.CROWDSECCFBOUNCERNS);
+			if (manualResyncRequested) {
+				logger.info('Manual resync requested (SYNC_ON_NEXT_TRIGGER); running it now');
+			}
 			return false;
 		},
 		needStartUpFetch: async (env) => {
-			if (testModeEnabled) return true;
-			// A manual resync does its own independent LAPI pull (it needs
-			// startup:true regardless), so the tick's own shared pull doesn't
-			// need to be a startup pull too.
+			// Resync has priority above startup fetch
 			if (manualResyncRequested) return false;
 			return needWarmUp(env.CROWDSECCFBOUNCERNS);
 		},
 		onResetRequested: async () => {
-			// IP-list mode has nothing to proactively clear on RESET: it just
-			// forces the next tick to be a startup pull, whose PUT already
-			// replaces the list's entire contents outright.
+			// IP-list mode has nothing to proactively clear on RESET
 			logger.info('RESET requested: next IP list tick will be a full startup pull (PUT replaces the list outright)');
 		},
 		runSync: async (env, decisions, needStartUpFetch) => {
-			// Clear the request right away, win or lose, so a failed resync
-			// never gets silently retried every tick — the operator has to
-			// ask again.
+			// Clear manual resync right away, we don't care if it works of fail.
 			if (manualResyncRequested) {
 				await clearManualResyncRequest(env.CROWDSECCFBOUNCERNS);
 			}
 
 			return manualResyncRequested
 				? await runManualResync(env)
-				: testModeEnabled
-					? await runTestModeSync(env, decisions)
-					: await (needStartUpFetch ? syncToIpListStartup(env, decisions) : syncToIpListWarmed(env, decisions));
+				: await (needStartUpFetch ? syncToIpListStartup(env, decisions) : syncToIpListWarmed(env, decisions));
 		},
 	});
 }

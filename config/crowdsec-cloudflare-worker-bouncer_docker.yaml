@@ -27,7 +27,7 @@ cloudflare_config:
                 mode: managed # Supported Modes "managed"|"invisible"|"non-interactive"                
           token: 
           account_name: x@x.com
-          ip_list_prefix: crowdsec
+          ip_list_name: crowdsec
           default_action: managed_challenge
           total_ip_list_capacity: 5000 # only this many latest IP decisions would be kept          
 

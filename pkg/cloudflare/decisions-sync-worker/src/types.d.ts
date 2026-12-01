@@ -102,24 +102,10 @@ export interface CrowdSecEnvKv extends CrowdSecEnvCommon {
  */
 export interface CrowdSecEnvIpLists extends CrowdSecEnvCommon {
 	/**
-	 * When "true", bypasses the normal startup/warmed sync entirely: each
-	 * tick does a full LAPI startup pull and PUTs only the first 10
-	 * ip/range-scoped IPs into a fixed list named "crowdsec_test" (must
-	 * already exist — this mode never creates it), logging how many were put
-	 * successfully. For sanity-checking CF_ACCOUNT_ID/CF_API_TOKEN access
-	 * against a small, non-traffic-facing list without risking real lists.
-	 * @optional
-	 * @default "false"
+	 * Full name of the single Cloudflare IP List this worker manages. Must
+	 * already exist — this worker never creates it.
 	 */
-	TEST_MODE?: string;
-
-	/**
-	 * Name prefix used to discover which Cloudflare IP List this worker is
-	 * allowed to manage.
-	 * @optional
-	 * @default "crowdsec_"
-	 */
-	IP_LIST_PREFIX?: string;
+	IP_LIST_NAME: string;
 
 	/**
 	 * Ceiling on how many IPs this worker will put into its managed list.

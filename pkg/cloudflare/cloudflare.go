@@ -392,8 +392,8 @@ func (m *CloudflareAccountManager) DeployDecisionsSyncWorker(crowdSecConfig cfg.
 		}
 	}
 	if syncCfg.SyncToListNotKV {
-		bindings["IP_LIST_PREFIX"] = cf.WorkerPlainTextBinding{
-			Text: syncCfg.IPListPrefix,
+		bindings["IP_LIST_NAME"] = cf.WorkerPlainTextBinding{
+			Text: syncCfg.IPListName,
 		}
 	}
 

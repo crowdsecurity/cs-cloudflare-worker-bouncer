@@ -91,7 +91,7 @@ func TestCreateWorkerParams_AccountNameBinding(t *testing.T) {
 	}
 }
 
-func TestSetDefaults_DecisionsSyncWorker(t *testing.T) {
+func TestSetDefaults_DecisionsSyncWorker_DefaultsToKV(t *testing.T) {
 	yamlCfg := []byte(`
 crowdsec_config:
   lapi_url: http://localhost:8080/
@@ -118,8 +118,33 @@ cloudflare_config:
 	if syncCfg.SyncToListNotKV {
 		t.Fatalf("SyncToListNotKV = %v, want false", syncCfg.SyncToListNotKV)
 	}
-	if syncCfg.IPListPrefix != "crowdsec_" {
-		t.Fatalf("IPListPrefix = %q, want %q", syncCfg.IPListPrefix, "crowdsec_")
+	if syncCfg.IPListName != "" {
+		t.Fatalf("IPListName = %q, want empty", syncCfg.IPListName)
+	}
+}
+
+func TestNewConfig_IPListNameRequiredWhenSyncToListNotKV(t *testing.T) {
+	yamlCfg := []byte(`
+crowdsec_config:
+  lapi_url: http://localhost:8080/
+  lapi_key: test-key
+  update_frequency: 10s
+cloudflare_config:
+  decisions_sync_worker:
+    sync_to_list_not_kv: true
+  accounts:
+    - id: acc1
+      token: tok1
+      zones:
+        - zone_id: zone1
+          actions: ["ban"]
+          default_action: ban
+          routes_to_protect: ["*example.com/*"]
+`)
+
+	_, err := cfg.NewConfig(bytes.NewReader(yamlCfg))
+	if err == nil {
+		t.Fatal("NewConfig: expected error when sync_to_list_not_kv is true and ip_list_name is empty, got nil")
 	}
 }
 
@@ -132,7 +157,7 @@ crowdsec_config:
 cloudflare_config:
   decisions_sync_worker:
     sync_to_list_not_kv: true
-    ip_list_prefix: myprefix_
+    ip_list_name: crowdsec_prod
   accounts:
     - id: acc1
       token: tok1
@@ -153,8 +178,8 @@ cloudflare_config:
 	if !syncCfg.SyncToListNotKV {
 		t.Fatalf("SyncToListNotKV = %v, want true", syncCfg.SyncToListNotKV)
 	}
-	if syncCfg.IPListPrefix != "myprefix_" {
-		t.Fatalf("IPListPrefix = %q, want %q", syncCfg.IPListPrefix, "myprefix_")
+	if syncCfg.IPListName != "crowdsec_prod" {
+		t.Fatalf("IPListName = %q, want %q", syncCfg.IPListName, "crowdsec_prod")
 	}
 }
 
