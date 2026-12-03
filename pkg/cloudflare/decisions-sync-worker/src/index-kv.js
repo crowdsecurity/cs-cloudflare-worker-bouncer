@@ -122,6 +122,7 @@ async function syncToKv(env, decisions, needStartUpFetch) {
  */
 async function scheduled(event, env, _ctx) {
 	await runScheduledSync(event, env, {
+		userAgent: 'cloudflare-kv-sync-worker/v1.0.0',
 		validateEnv,
 		needStartUpFetch: (env) => needWarmUp(env.CROWDSECCFBOUNCERNS),
 		onResetRequested: async (env) => {

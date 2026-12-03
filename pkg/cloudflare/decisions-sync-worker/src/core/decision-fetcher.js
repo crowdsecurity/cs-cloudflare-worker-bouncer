@@ -6,7 +6,10 @@
 
 import logger from '../utils/logger.js';
 
-const USER_AGENT = 'cloudflare-worker-bouncer/v1.0.0';
+// Fallback only — every real caller is expected to pass its own
+// entrypoint-specific User-Agent (see index-kv.js/index-ip-lists.js) so LAPI
+// request logs can tell the two compiled workers apart.
+const DEFAULT_USER_AGENT = 'cloudflare-worker-bouncer/v1.0.0';
 const WARMED_UP_KEY = 'WARMED_UP';
 const RESET_KEY = 'RESET';
 const SYNC_LOCK_KEY = 'SYNC_IN_PROGRESS';
@@ -190,6 +193,7 @@ function normalizeAndFilterDecisions(decisions) {
  * @param {string[]} [options.scenariosContaining] - Filter by scenarios containing these strings
  * @param {string[]} [options.scenariosNotContaining] - Exclude scenarios containing these strings
  * @param {string[]} [options.origins] - Filter by decision origins
+ * @param {string} [options.userAgent] - User-Agent to identify the calling worker/entrypoint; defaults to a generic fallback
  * @returns {Promise<import('../types.js').DecisionStreamResponse>} Object with new and deleted decisions
  * @throws {Error} If the LAPI request fails
  */
@@ -204,7 +208,7 @@ export async function fetchDecisionsStream(lapiUrl, apiKey, options = {}) {
 		headers: {
 			'Content-Type': 'application/json',
 			'X-Api-Key': apiKey,
-			'User-Agent': USER_AGENT,
+			'User-Agent': options.userAgent || DEFAULT_USER_AGENT,
 		},
 	});
 

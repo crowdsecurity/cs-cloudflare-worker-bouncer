@@ -25,6 +25,7 @@ function validateCommonEnv(env) {
 
 /**
  * @typedef {Object} SyncHooks
+ * @property {string} userAgent - identifies which compiled entrypoint (KV vs IP-list) is making the LAPI request, so server-side logs can tell them apart
  * @property {(env: import('../types.js').CrowdSecEnv) => string | null} [validateEnv] - extra env validation beyond validateCommonEnv
  * @property {(env: import('../types.js').CrowdSecEnv) => Promise<boolean>} [shouldSkip] - checked right after the lock is acquired, before any LAPI pull; returning true no-ops the entire tick (e.g. waiting out a backoff)
  * @property {(env: import('../types.js').CrowdSecEnv) => Promise<boolean>} needStartUpFetch - whether this tick must be a full LAPI pull
@@ -100,6 +101,7 @@ export async function runScheduledSync(event, env, hooks) {
 				scenariosContaining,
 				scenariosNotContaining,
 				origins,
+				userAgent: hooks.userAgent,
 			});
 
 			const duration = ((Date.now() - startTime) / 1000).toFixed(2);

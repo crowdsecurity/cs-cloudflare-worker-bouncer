@@ -145,15 +145,57 @@ type DecisionsSyncWorkerConfig struct {
 	// only ever one sync target's completion to wait on. The IP Lists
 	// themselves and the firewall rules referencing them must be provisioned
 	// externally; this only manages list membership.
+	//
+	// This raw bool only exists for YAML unmarshaling (a single decoded
+	// struct can't pick between two Go types from a sibling field). Once a
+	// config is loaded and validated, use SyncTarget() to get a
+	// mode-specific, type-safe view instead of re-branching on this field.
 	SyncToListNotKV bool `yaml:"sync_to_list_not_kv,omitempty"`
 
 	// IPListName is the full name of the single Cloudflare IP List this
 	// worker manages. Required when SyncToListNotKV is true; the list must
-	// already exist — this worker never creates it.
+	// already exist — this worker never creates it. Meaningless (and must be
+	// empty) when SyncToListNotKV is false — read it via SyncTarget() rather
+	// than directly, so a KV-mode caller can't accidentally reference it.
 	IPListName string `yaml:"ip_list_name,omitempty"`
 }
 
 func (d *DecisionsSyncWorkerConfig) setDefaults() {}
+
+// SyncTarget is which single destination the decisions sync worker writes
+// to — implemented by exactly one of KVSyncTarget or IPListSyncTarget, never
+// both. Call sites that only care about one mode's own data (e.g.
+// IPListName) use a type assertion/switch on this instead of reading
+// DecisionsSyncWorkerConfig's raw fields directly, so a KV-mode caller has no
+// way to reach an IP-list-only field (or vice versa).
+type SyncTarget interface {
+	isSyncTarget()
+}
+
+// KVSyncTarget: decisions sync to the Worker's KV store (the L7 bouncer
+// worker's data source).
+type KVSyncTarget struct{}
+
+func (KVSyncTarget) isSyncTarget() {}
+
+// IPListSyncTarget: 'ip'/'range' scoped decisions sync to a single,
+// pre-existing Cloudflare IP List (used for L3/4 firewall-rule bouncing).
+type IPListSyncTarget struct {
+	// ListName is the full name of the Cloudflare IP List to manage.
+	ListName string
+}
+
+func (IPListSyncTarget) isSyncTarget() {}
+
+// SyncTarget returns the mode-specific view of d, chosen by SyncToListNotKV.
+// Call this once a config has passed NewConfig's validation (which already
+// guarantees IPListName is non-empty whenever SyncToListNotKV is true).
+func (d *DecisionsSyncWorkerConfig) SyncTarget() SyncTarget {
+	if d.SyncToListNotKV {
+		return IPListSyncTarget{ListName: d.IPListName}
+	}
+	return KVSyncTarget{}
+}
 
 type CloudflareConfig struct {
 	Worker              CloudflareWorkerCreateParams `yaml:"worker"`

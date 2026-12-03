@@ -29,7 +29,7 @@ var workerScript string
 
 // Two independent compiled workers, each with exactly one sync target
 // (Cloudflare KV or a Cloudflare IP List). Which one gets deployed is chosen
-// by DeployDecisionsSyncWorker per syncCfg.SyncToListNotKV — never both, and
+// by DeployDecisionsSyncWorker per syncCfg.SyncTarget() — never both, and
 // never a runtime flag inside the worker itself.
 //
 //go:embed decisions-sync-worker/dist/kv-sync-worker.js
@@ -340,7 +340,7 @@ func (m *CloudflareAccountManager) DeployInfra() error {
 // DeployDecisionsSyncWorker deploys the autonomous decisions sync worker.
 // This worker runs on a cron schedule and syncs decisions from CrowdSec LAPI
 // to exactly one target — Cloudflare KV or a Cloudflare IP List — per
-// syncCfg.SyncToListNotKV.
+// syncCfg.SyncTarget().
 func (m *CloudflareAccountManager) DeployDecisionsSyncWorker(crowdSecConfig cfg.CrowdSecConfig, syncCfg cfg.DecisionsSyncWorkerConfig) error {
 	m.logger.Infof("Deploying decisions sync worker %s with cron schedule: %s", m.Worker.DecisionsSyncScriptName, syncCfg.Cron)
 
@@ -367,14 +367,6 @@ func (m *CloudflareAccountManager) DeployDecisionsSyncWorker(crowdSecConfig cfg.
 		},
 	}
 
-	// CF_KV_NAMESPACE_ID is only used by the KV-target worker for its bulk KV
-	// REST calls; the IP-lists-target worker never touches KV decision data.
-	if !syncCfg.SyncToListNotKV {
-		bindings["CF_KV_NAMESPACE_ID"] = cf.WorkerPlainTextBinding{
-			Text: m.NamespaceID,
-		}
-	}
-
 	// Only add filter bindings if they have values (Cloudflare doesn't allow empty text bindings)
 	if includeScenarios != "" {
 		bindings["INCLUDE_SCENARIOS"] = cf.WorkerPlainTextBinding{
@@ -391,14 +383,19 @@ func (m *CloudflareAccountManager) DeployDecisionsSyncWorker(crowdSecConfig cfg.
 			Text: origins,
 		}
 	}
-	if syncCfg.SyncToListNotKV {
-		bindings["IP_LIST_NAME"] = cf.WorkerPlainTextBinding{
-			Text: syncCfg.IPListName,
-		}
-	}
 
-	decisionsSyncWorkerScript := kvSyncWorkerScript
-	if syncCfg.SyncToListNotKV {
+	var decisionsSyncWorkerScript string
+	switch target := syncCfg.SyncTarget().(type) {
+	case cfg.KVSyncTarget:
+		// CF_KV_NAMESPACE_ID is only used for bulk operations on KV via API
+		bindings["CF_KV_NAMESPACE_ID"] = cf.WorkerPlainTextBinding{
+			Text: m.NamespaceID,
+		}
+		decisionsSyncWorkerScript = kvSyncWorkerScript
+	case cfg.IPListSyncTarget:
+		bindings["IP_LIST_NAME"] = cf.WorkerPlainTextBinding{
+			Text: target.ListName,
+		}
 		decisionsSyncWorkerScript = ipListsSyncWorkerScript
 	}
 

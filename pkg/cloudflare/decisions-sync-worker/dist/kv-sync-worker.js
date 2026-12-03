@@ -69,6 +69,7 @@ function error(message, context = {}) {
 });
 
 ;// ./src/core/decision-fetcher.js
+/* unused harmony import specifier */ var decision_fetcher_logger;
 /**
  * CrowdSec LAPI Decision Fetcher
  * Fetches security decisions from CrowdSec LAPI or BLaaS endpoint
@@ -77,7 +78,10 @@ function error(message, context = {}) {
 
 
 
-const USER_AGENT = 'cloudflare-worker-bouncer/v1.0.0';
+// Fallback only — every real caller is expected to pass its own
+// entrypoint-specific User-Agent (see index-kv.js/index-ip-lists.js) so LAPI
+// request logs can tell the two compiled workers apart.
+const DEFAULT_USER_AGENT = 'cloudflare-worker-bouncer/v1.0.0';
 const WARMED_UP_KEY = 'WARMED_UP';
 const decision_fetcher_RESET_KEY = 'RESET';
 const SYNC_LOCK_KEY = 'SYNC_IN_PROGRESS';
@@ -149,7 +153,7 @@ async function shouldReset(kvNamespace) {
 		const resetValue = await kvNamespace.get(decision_fetcher_RESET_KEY);
 		return resetValue === 'true';
 	} catch (error) {
-		logger.error('Failed to check RESET key', { error: error.message });
+		decision_fetcher_logger.error('Failed to check RESET key', { error: error.message });
 		return false;
 	}
 }
@@ -261,6 +265,7 @@ function normalizeAndFilterDecisions(decisions) {
  * @param {string[]} [options.scenariosContaining] - Filter by scenarios containing these strings
  * @param {string[]} [options.scenariosNotContaining] - Exclude scenarios containing these strings
  * @param {string[]} [options.origins] - Filter by decision origins
+ * @param {string} [options.userAgent] - User-Agent to identify the calling worker/entrypoint; defaults to a generic fallback
  * @returns {Promise<import('../types.js').DecisionStreamResponse>} Object with new and deleted decisions
  * @throws {Error} If the LAPI request fails
  */
@@ -275,7 +280,7 @@ async function fetchDecisionsStream(lapiUrl, apiKey, options = {}) {
 		headers: {
 			'Content-Type': 'application/json',
 			'X-Api-Key': apiKey,
-			'User-Agent': USER_AGENT,
+			'User-Agent': options.userAgent || DEFAULT_USER_AGENT,
 		},
 	});
 
@@ -351,6 +356,7 @@ function validateCommonEnv(env) {
 
 /**
  * @typedef {Object} SyncHooks
+ * @property {string} userAgent - identifies which compiled entrypoint (KV vs IP-list) is making the LAPI request, so server-side logs can tell them apart
  * @property {(env: import('../types.js').CrowdSecEnv) => string | null} [validateEnv] - extra env validation beyond validateCommonEnv
  * @property {(env: import('../types.js').CrowdSecEnv) => Promise<boolean>} [shouldSkip] - checked right after the lock is acquired, before any LAPI pull; returning true no-ops the entire tick (e.g. waiting out a backoff)
  * @property {(env: import('../types.js').CrowdSecEnv) => Promise<boolean>} needStartUpFetch - whether this tick must be a full LAPI pull
@@ -403,13 +409,18 @@ async function runScheduledSync(event, env, hooks) {
 			const needStartUpFetch = await hooks.needStartUpFetch(env);
 			logger.info('Determined fetch mode', { startup: needStartUpFetch });
 
-			const resetRequested = await shouldReset(env.CROWDSECCFBOUNCERNS);
-			if (resetRequested && hooks.onResetRequested) {
-				await hooks.onResetRequested(env, resetRequested);
-			}
-			if (resetRequested) {
-				await clearResetFlag(env.CROWDSECCFBOUNCERNS);
-			}
+			// No reset for List sync, we'd use a startup or manualResync
+			//
+			// const resetRequested = await shouldReset(env.CROWDSECCFBOUNCERNS);
+			// // Clear reset in any case, if hook fails we don't reset again.
+			// if (resetRequested) {
+			// 	await clearResetFlag(env.CROWDSECCFBOUNCERNS);
+			// }
+
+			// if (resetRequested && hooks.onResetRequested) {
+			// 	await hooks.onResetRequested(env, resetRequested);
+			// }
+			
 
 			// Parse optional filter configuration
 			const scenariosContaining = env.INCLUDE_SCENARIOS ? env.INCLUDE_SCENARIOS.split(',').map((s) => s.trim()) : [];
@@ -421,6 +432,7 @@ async function runScheduledSync(event, env, hooks) {
 				scenariosContaining,
 				scenariosNotContaining,
 				origins,
+				userAgent: hooks.userAgent,
 			});
 
 			const duration = ((Date.now() - startTime) / 1000).toFixed(2);
@@ -1042,6 +1054,7 @@ async function syncToKv(env, decisions, needStartUpFetch) {
  */
 async function scheduled(event, env, _ctx) {
 	await runScheduledSync(event, env, {
+		userAgent: 'cloudflare-kv-sync-worker/v1.0.0',
 		validateEnv,
 		needStartUpFetch: (env) => needWarmUp(env.CROWDSECCFBOUNCERNS),
 		onResetRequested: async (env) => {

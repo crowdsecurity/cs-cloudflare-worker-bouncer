@@ -183,6 +183,22 @@ cloudflare_config:
 	}
 }
 
+func TestDecisionsSyncWorkerConfig_SyncTarget(t *testing.T) {
+	kvCfg := cfg.DecisionsSyncWorkerConfig{}
+	if _, ok := kvCfg.SyncTarget().(cfg.KVSyncTarget); !ok {
+		t.Fatalf("SyncTarget() = %#v, want cfg.KVSyncTarget", kvCfg.SyncTarget())
+	}
+
+	ipListCfg := cfg.DecisionsSyncWorkerConfig{SyncToListNotKV: true, IPListName: "crowdsec_prod"}
+	target, ok := ipListCfg.SyncTarget().(cfg.IPListSyncTarget)
+	if !ok {
+		t.Fatalf("SyncTarget() = %#v, want cfg.IPListSyncTarget", ipListCfg.SyncTarget())
+	}
+	if target.ListName != "crowdsec_prod" {
+		t.Fatalf("SyncTarget().ListName = %q, want %q", target.ListName, "crowdsec_prod")
+	}
+}
+
 func TestSetDefaults_AnalyticsDataset(t *testing.T) {
 	yamlCfg := []byte(`
 crowdsec_config:

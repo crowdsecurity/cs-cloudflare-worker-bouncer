@@ -69,6 +69,7 @@ function error(message, context = {}) {
 });
 
 ;// ./src/core/decision-fetcher.js
+/* unused harmony import specifier */ var decision_fetcher_logger;
 /**
  * CrowdSec LAPI Decision Fetcher
  * Fetches security decisions from CrowdSec LAPI or BLaaS endpoint
@@ -77,7 +78,10 @@ function error(message, context = {}) {
 
 
 
-const USER_AGENT = 'cloudflare-worker-bouncer/v1.0.0';
+// Fallback only — every real caller is expected to pass its own
+// entrypoint-specific User-Agent (see index-kv.js/index-ip-lists.js) so LAPI
+// request logs can tell the two compiled workers apart.
+const DEFAULT_USER_AGENT = 'cloudflare-worker-bouncer/v1.0.0';
 const WARMED_UP_KEY = 'WARMED_UP';
 const RESET_KEY = 'RESET';
 const SYNC_LOCK_KEY = 'SYNC_IN_PROGRESS';
@@ -149,7 +153,7 @@ async function shouldReset(kvNamespace) {
 		const resetValue = await kvNamespace.get(RESET_KEY);
 		return resetValue === 'true';
 	} catch (error) {
-		logger.error('Failed to check RESET key', { error: error.message });
+		decision_fetcher_logger.error('Failed to check RESET key', { error: error.message });
 		return false;
 	}
 }
@@ -261,6 +265,7 @@ function normalizeAndFilterDecisions(decisions) {
  * @param {string[]} [options.scenariosContaining] - Filter by scenarios containing these strings
  * @param {string[]} [options.scenariosNotContaining] - Exclude scenarios containing these strings
  * @param {string[]} [options.origins] - Filter by decision origins
+ * @param {string} [options.userAgent] - User-Agent to identify the calling worker/entrypoint; defaults to a generic fallback
  * @returns {Promise<import('../types.js').DecisionStreamResponse>} Object with new and deleted decisions
  * @throws {Error} If the LAPI request fails
  */
@@ -275,7 +280,7 @@ async function fetchDecisionsStream(lapiUrl, apiKey, options = {}) {
 		headers: {
 			'Content-Type': 'application/json',
 			'X-Api-Key': apiKey,
-			'User-Agent': USER_AGENT,
+			'User-Agent': options.userAgent || DEFAULT_USER_AGENT,
 		},
 	});
 
@@ -351,6 +356,7 @@ function validateCommonEnv(env) {
 
 /**
  * @typedef {Object} SyncHooks
+ * @property {string} userAgent - identifies which compiled entrypoint (KV vs IP-list) is making the LAPI request, so server-side logs can tell them apart
  * @property {(env: import('../types.js').CrowdSecEnv) => string | null} [validateEnv] - extra env validation beyond validateCommonEnv
  * @property {(env: import('../types.js').CrowdSecEnv) => Promise<boolean>} [shouldSkip] - checked right after the lock is acquired, before any LAPI pull; returning true no-ops the entire tick (e.g. waiting out a backoff)
  * @property {(env: import('../types.js').CrowdSecEnv) => Promise<boolean>} needStartUpFetch - whether this tick must be a full LAPI pull
@@ -403,13 +409,18 @@ async function runScheduledSync(event, env, hooks) {
 			const needStartUpFetch = await hooks.needStartUpFetch(env);
 			logger.info('Determined fetch mode', { startup: needStartUpFetch });
 
-			const resetRequested = await shouldReset(env.CROWDSECCFBOUNCERNS);
-			if (resetRequested && hooks.onResetRequested) {
-				await hooks.onResetRequested(env, resetRequested);
-			}
-			if (resetRequested) {
-				await clearResetFlag(env.CROWDSECCFBOUNCERNS);
-			}
+			// No reset for List sync, we'd use a startup or manualResync
+			//
+			// const resetRequested = await shouldReset(env.CROWDSECCFBOUNCERNS);
+			// // Clear reset in any case, if hook fails we don't reset again.
+			// if (resetRequested) {
+			// 	await clearResetFlag(env.CROWDSECCFBOUNCERNS);
+			// }
+
+			// if (resetRequested && hooks.onResetRequested) {
+			// 	await hooks.onResetRequested(env, resetRequested);
+			// }
+			
 
 			// Parse optional filter configuration
 			const scenariosContaining = env.INCLUDE_SCENARIOS ? env.INCLUDE_SCENARIOS.split(',').map((s) => s.trim()) : [];
@@ -421,6 +432,7 @@ async function runScheduledSync(event, env, hooks) {
 				scenariosContaining,
 				scenariosNotContaining,
 				origins,
+				userAgent: hooks.userAgent,
 			});
 
 			const duration = ((Date.now() - startTime) / 1000).toFixed(2);
@@ -994,6 +1006,7 @@ async function clearManualResyncRequest(kvNamespace) {
 // pull or any other IP-list action — win or lose, so a failing startup
 // (list lookup or PUT) can't be retried in a tight loop either.
 const IP_LIST_STARTUP_BACKOFF_HOURS = 25;
+const USER_AGENT = 'cloudflare-list-sync-worker/v1.0.0';
 
 /**
  * Resolve the single IP list this worker manages, by its exact IP_LIST_NAME.
@@ -1220,7 +1233,7 @@ async function runManualResync(env) {
 		const currentItems = await getListItems(env.CF_ACCOUNT_ID, env.CF_API_TOKEN, list.id);
 
 		const lapiUrl = env.LAPI_URL.replace(/\/$/, '');
-		const decisions = await fetchDecisionsStream(lapiUrl, env.LAPI_KEY, { startup: true });
+		const decisions = await fetchDecisionsStream(lapiUrl, env.LAPI_KEY, { startup: true, userAgent: USER_AGENT });
 		const desiredIps = [...new Set(filterIpListScopes(decisions.new).map((d) => d.value))];
 
 		const { toAdd: allToAdd, toRemove } = diffIpList(desiredIps, currentItems);
@@ -1326,11 +1339,9 @@ async function scheduled(event, env, _ctx) {
 	let manualResyncRequested = false;
 
 	await runScheduledSync(event, env, {
+		userAgent: USER_AGENT,
 		shouldSkip: async (env) => {
-			// Backoff has max priority: if one is active (rate limit, or the
-			// post-startup pacing window), do nothing else this tick at all —
-			// not even an operator-requested manual resync, since the whole
-			// point of a rate-limit backoff is to stop hitting the API.
+			// Backoff has max priority
 			const ipListBackoffUntil = await getIpListBackoffUntil(env.CROWDSECCFBOUNCERNS);
 			if (ipListBackoffUntil && ipListBackoffUntil > new Date()) {
 				logger.warn('Waiting out a previous rate limit or post-startup pause; doing nothing this tick', {
@@ -1346,22 +1357,16 @@ async function scheduled(event, env, _ctx) {
 			return false;
 		},
 		needStartUpFetch: async (env) => {
-			// A manual resync does its own independent LAPI pull (it needs
-			// startup:true regardless), so the tick's own shared pull doesn't
-			// need to be a startup pull too.
+			// Resync has priority above startup fetch
 			if (manualResyncRequested) return false;
 			return needWarmUp(env.CROWDSECCFBOUNCERNS);
 		},
 		onResetRequested: async () => {
-			// IP-list mode has nothing to proactively clear on RESET: it just
-			// forces the next tick to be a startup pull, whose PUT already
-			// replaces the list's entire contents outright.
+			// IP-list mode has nothing to proactively clear on RESET
 			logger.info('RESET requested: next IP list tick will be a full startup pull (PUT replaces the list outright)');
 		},
 		runSync: async (env, decisions, needStartUpFetch) => {
-			// Clear the request right away, win or lose, so a failed resync
-			// never gets silently retried every tick — the operator has to
-			// ask again.
+			// Clear manual resync right away, we don't care if it works of fail.
 			if (manualResyncRequested) {
 				await clearManualResyncRequest(env.CROWDSECCFBOUNCERNS);
 			}

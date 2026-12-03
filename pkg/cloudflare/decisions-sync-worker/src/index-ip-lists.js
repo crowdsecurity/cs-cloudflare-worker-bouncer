@@ -33,6 +33,7 @@ import {
 // pull or any other IP-list action — win or lose, so a failing startup
 // (list lookup or PUT) can't be retried in a tight loop either.
 const IP_LIST_STARTUP_BACKOFF_HOURS = 25;
+const USER_AGENT = 'cloudflare-list-sync-worker/v1.0.0';
 
 /**
  * Resolve the single IP list this worker manages, by its exact IP_LIST_NAME.
@@ -259,7 +260,7 @@ async function runManualResync(env) {
 		const currentItems = await getListItems(env.CF_ACCOUNT_ID, env.CF_API_TOKEN, list.id);
 
 		const lapiUrl = env.LAPI_URL.replace(/\/$/, '');
-		const decisions = await fetchDecisionsStream(lapiUrl, env.LAPI_KEY, { startup: true });
+		const decisions = await fetchDecisionsStream(lapiUrl, env.LAPI_KEY, { startup: true, userAgent: USER_AGENT });
 		const desiredIps = [...new Set(filterIpListScopes(decisions.new).map((d) => d.value))];
 
 		const { toAdd: allToAdd, toRemove } = diffIpList(desiredIps, currentItems);
@@ -365,6 +366,7 @@ async function scheduled(event, env, _ctx) {
 	let manualResyncRequested = false;
 
 	await runScheduledSync(event, env, {
+		userAgent: USER_AGENT,
 		shouldSkip: async (env) => {
 			// Backoff has max priority
 			const ipListBackoffUntil = await getIpListBackoffUntil(env.CROWDSECCFBOUNCERNS);
