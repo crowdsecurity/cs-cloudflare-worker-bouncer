@@ -91,6 +91,114 @@ func TestCreateWorkerParams_AccountNameBinding(t *testing.T) {
 	}
 }
 
+func TestSetDefaults_DecisionsSyncWorker_DefaultsToKV(t *testing.T) {
+	yamlCfg := []byte(`
+crowdsec_config:
+  lapi_url: http://localhost:8080/
+  lapi_key: test-key
+  update_frequency: 10s
+cloudflare_config:
+  accounts:
+    - id: acc1
+      token: tok1
+      zones:
+        - zone_id: zone1
+          actions: ["ban"]
+          default_action: ban
+          routes_to_protect: ["*example.com/*"]
+`)
+
+	config, err := cfg.NewConfig(bytes.NewReader(yamlCfg))
+	if err != nil {
+		t.Fatalf("NewConfig: %v", err)
+	}
+
+	syncCfg := config.CloudflareConfig.DecisionsSyncWorker
+
+	if syncCfg.SyncToListNotKV {
+		t.Fatalf("SyncToListNotKV = %v, want false", syncCfg.SyncToListNotKV)
+	}
+	if syncCfg.IPListName != "" {
+		t.Fatalf("IPListName = %q, want empty", syncCfg.IPListName)
+	}
+}
+
+func TestNewConfig_IPListNameRequiredWhenSyncToListNotKV(t *testing.T) {
+	yamlCfg := []byte(`
+crowdsec_config:
+  lapi_url: http://localhost:8080/
+  lapi_key: test-key
+  update_frequency: 10s
+cloudflare_config:
+  decisions_sync_worker:
+    sync_to_list_not_kv: true
+  accounts:
+    - id: acc1
+      token: tok1
+      zones:
+        - zone_id: zone1
+          actions: ["ban"]
+          default_action: ban
+          routes_to_protect: ["*example.com/*"]
+`)
+
+	_, err := cfg.NewConfig(bytes.NewReader(yamlCfg))
+	if err == nil {
+		t.Fatal("NewConfig: expected error when sync_to_list_not_kv is true and ip_list_name is empty, got nil")
+	}
+}
+
+func TestSetDefaults_DecisionsSyncWorker_ExplicitValuesPreserved(t *testing.T) {
+	yamlCfg := []byte(`
+crowdsec_config:
+  lapi_url: http://localhost:8080/
+  lapi_key: test-key
+  update_frequency: 10s
+cloudflare_config:
+  decisions_sync_worker:
+    sync_to_list_not_kv: true
+    ip_list_name: crowdsec_prod
+  accounts:
+    - id: acc1
+      token: tok1
+      zones:
+        - zone_id: zone1
+          actions: ["ban"]
+          default_action: ban
+          routes_to_protect: ["*example.com/*"]
+`)
+
+	config, err := cfg.NewConfig(bytes.NewReader(yamlCfg))
+	if err != nil {
+		t.Fatalf("NewConfig: %v", err)
+	}
+
+	syncCfg := config.CloudflareConfig.DecisionsSyncWorker
+
+	if !syncCfg.SyncToListNotKV {
+		t.Fatalf("SyncToListNotKV = %v, want true", syncCfg.SyncToListNotKV)
+	}
+	if syncCfg.IPListName != "crowdsec_prod" {
+		t.Fatalf("IPListName = %q, want %q", syncCfg.IPListName, "crowdsec_prod")
+	}
+}
+
+func TestDecisionsSyncWorkerConfig_SyncTarget(t *testing.T) {
+	kvCfg := cfg.DecisionsSyncWorkerConfig{}
+	if _, ok := kvCfg.SyncTarget().(cfg.KVSyncTarget); !ok {
+		t.Fatalf("SyncTarget() = %#v, want cfg.KVSyncTarget", kvCfg.SyncTarget())
+	}
+
+	ipListCfg := cfg.DecisionsSyncWorkerConfig{SyncToListNotKV: true, IPListName: "crowdsec_prod"}
+	target, ok := ipListCfg.SyncTarget().(cfg.IPListSyncTarget)
+	if !ok {
+		t.Fatalf("SyncTarget() = %#v, want cfg.IPListSyncTarget", ipListCfg.SyncTarget())
+	}
+	if target.ListName != "crowdsec_prod" {
+		t.Fatalf("SyncTarget().ListName = %q, want %q", target.ListName, "crowdsec_prod")
+	}
+}
+
 func TestSetDefaults_AnalyticsDataset(t *testing.T) {
 	yamlCfg := []byte(`
 crowdsec_config:

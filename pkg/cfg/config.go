@@ -135,6 +135,66 @@ func (w *CloudflareWorkerCreateParams) CreateWorkerParams(workerScript string, i
 
 type DecisionsSyncWorkerConfig struct {
 	Cron string `yaml:"cron"` // Cron schedule for autonomous decisions sync (e.g., "*/5 * * * *" for every 5 minutes)
+
+	// SyncToListNotKV selects which single sync target the worker uses: false
+	// (default) syncs decisions to the Worker's KV store (the L7 bouncer
+	// worker's data source); true syncs 'ip'/'range' scoped decisions to
+	// Cloudflare IP Lists instead (used for L3/4 firewall-rule bouncing). The
+	// two modes are mutually exclusive — the worker always does exactly one,
+	// never both — which keeps the warmup/WARMED_UP handling simple: there is
+	// only ever one sync target's completion to wait on. The IP Lists
+	// themselves and the firewall rules referencing them must be provisioned
+	// externally; this only manages list membership.
+	//
+	// This raw bool only exists for YAML unmarshaling (a single decoded
+	// struct can't pick between two Go types from a sibling field). Once a
+	// config is loaded and validated, use SyncTarget() to get a
+	// mode-specific, type-safe view instead of re-branching on this field.
+	SyncToListNotKV bool `yaml:"sync_to_list_not_kv,omitempty"`
+
+	// IPListName is the full name of the single Cloudflare IP List this
+	// worker manages. Required when SyncToListNotKV is true; the list must
+	// already exist — this worker never creates it. Meaningless (and must be
+	// empty) when SyncToListNotKV is false — read it via SyncTarget() rather
+	// than directly, so a KV-mode caller can't accidentally reference it.
+	IPListName string `yaml:"ip_list_name,omitempty"`
+}
+
+func (d *DecisionsSyncWorkerConfig) setDefaults() {}
+
+// SyncTarget is which single destination the decisions sync worker writes
+// to — implemented by exactly one of KVSyncTarget or IPListSyncTarget, never
+// both. Call sites that only care about one mode's own data (e.g.
+// IPListName) use a type assertion/switch on this instead of reading
+// DecisionsSyncWorkerConfig's raw fields directly, so a KV-mode caller has no
+// way to reach an IP-list-only field (or vice versa).
+type SyncTarget interface {
+	isSyncTarget()
+}
+
+// KVSyncTarget: decisions sync to the Worker's KV store (the L7 bouncer
+// worker's data source).
+type KVSyncTarget struct{}
+
+func (KVSyncTarget) isSyncTarget() {}
+
+// IPListSyncTarget: 'ip'/'range' scoped decisions sync to a single,
+// pre-existing Cloudflare IP List (used for L3/4 firewall-rule bouncing).
+type IPListSyncTarget struct {
+	// ListName is the full name of the Cloudflare IP List to manage.
+	ListName string
+}
+
+func (IPListSyncTarget) isSyncTarget() {}
+
+// SyncTarget returns the mode-specific view of d, chosen by SyncToListNotKV.
+// Call this once a config has passed NewConfig's validation (which already
+// guarantees IPListName is non-empty whenever SyncToListNotKV is true).
+func (d *DecisionsSyncWorkerConfig) SyncTarget() SyncTarget {
+	if d.SyncToListNotKV {
+		return IPListSyncTarget{ListName: d.IPListName}
+	}
+	return KVSyncTarget{}
 }
 
 type CloudflareConfig struct {
@@ -248,7 +308,12 @@ func NewConfig(reader io.Reader) (*BouncerConfig, error) {
 			zoneIDSet[zone.ID] = true
 		}
 	}
-	config.CloudflareConfig.Worker.setDefaults() // set defaults for worker
+	config.CloudflareConfig.Worker.setDefaults()              // set defaults for worker
+	config.CloudflareConfig.DecisionsSyncWorker.setDefaults() // set defaults for decisions sync worker
+
+	if config.CloudflareConfig.DecisionsSyncWorker.SyncToListNotKV && config.CloudflareConfig.DecisionsSyncWorker.IPListName == "" {
+		return nil, fmt.Errorf("decisions_sync_worker.ip_list_name is required when sync_to_list_not_kv is true")
+	}
 
 	if !validAnalyticsDataset.MatchString(config.CloudflareConfig.Worker.AnalyticsDataset) {
 		return nil, fmt.Errorf("invalid analytics_dataset %q: must match %s", config.CloudflareConfig.Worker.AnalyticsDataset, validAnalyticsDataset.String())
@@ -464,4 +529,5 @@ func setDefaults(cfg *BouncerConfig) {
 	}
 	cfg.CloudflareConfig.Worker.setDefaults()
 	cfg.CloudflareConfig.DecisionsSyncWorker.Cron = "*/5 * * * *" // Default: every 5 minutes
+	cfg.CloudflareConfig.DecisionsSyncWorker.setDefaults()
 }
