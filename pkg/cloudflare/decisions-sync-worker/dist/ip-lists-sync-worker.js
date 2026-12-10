@@ -69,7 +69,6 @@ function error(message, context = {}) {
 });
 
 ;// ./src/core/decision-fetcher.js
-/* unused harmony import specifier */ var decision_fetcher_logger;
 /**
  * CrowdSec LAPI Decision Fetcher
  * Fetches security decisions from CrowdSec LAPI or BLaaS endpoint
@@ -153,7 +152,7 @@ async function shouldReset(kvNamespace) {
 		const resetValue = await kvNamespace.get(RESET_KEY);
 		return resetValue === 'true';
 	} catch (error) {
-		decision_fetcher_logger.error('Failed to check RESET key', { error: error.message });
+		logger.error('Failed to check RESET key', { error: error.message });
 		return false;
 	}
 }
@@ -409,18 +408,15 @@ async function runScheduledSync(event, env, hooks) {
 			const needStartUpFetch = await hooks.needStartUpFetch(env);
 			logger.info('Determined fetch mode', { startup: needStartUpFetch });
 
-			// No reset for List sync, we'd use a startup or manualResync
-			//
-			// const resetRequested = await shouldReset(env.CROWDSECCFBOUNCERNS);
-			// // Clear reset in any case, if hook fails we don't reset again.
-			// if (resetRequested) {
-			// 	await clearResetFlag(env.CROWDSECCFBOUNCERNS);
-			// }
+			const resetRequested = await shouldReset(env.CROWDSECCFBOUNCERNS);
+			// Clear reset in any case, if hook fails we don't reset again.
+			if (resetRequested) {
+				await clearResetFlag(env.CROWDSECCFBOUNCERNS);
+			}
 
-			// if (resetRequested && hooks.onResetRequested) {
-			// 	await hooks.onResetRequested(env, resetRequested);
-			// }
-			
+			if (resetRequested && hooks.onResetRequested) {
+				await hooks.onResetRequested(env, resetRequested);
+			}
 
 			// Parse optional filter configuration
 			const scenariosContaining = env.INCLUDE_SCENARIOS ? env.INCLUDE_SCENARIOS.split(',').map((s) => s.trim()) : [];
