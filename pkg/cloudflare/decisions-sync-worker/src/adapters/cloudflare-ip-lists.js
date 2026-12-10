@@ -368,17 +368,6 @@ export async function getIpListBackoffUntil(kvNamespace) {
 }
 
 /**
- * Record that IP list writes should not be attempted again until the given
- * number of seconds from now — set after a 429 with a Retry-After header.
- * @param {KVNamespace} kvNamespace
- * @param {number} retryAfterSeconds
- */
-export async function setIpListBackoff(kvNamespace, retryAfterSeconds) {
-	const until = new Date(Date.now() + retryAfterSeconds * 1000);
-	await kvNamespace.put(BACKOFF_IPLIST_UNTIL_KEY, until.toISOString());
-}
-
-/**
  * Record that IP list writes should not be attempted again for the given
  * number of hours — used after a startup pull's PUT (or the list lookup
  * before it) succeeds or fails, to pace how often a full-list PUT is tried.

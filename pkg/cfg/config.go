@@ -150,7 +150,7 @@ type DecisionsSyncWorkerConfig struct {
 	// struct can't pick between two Go types from a sibling field). Once a
 	// config is loaded and validated, use SyncTarget() to get a
 	// mode-specific, type-safe view instead of re-branching on this field.
-	SyncToListNotKV bool `yaml:"sync_to_list_not_kv,omitempty"`
+	SyncToListNotKV bool `yaml:"sync_to_list_not_kv"`
 
 	// IPListName is the full name of the single Cloudflare IP List this
 	// worker manages. Required when SyncToListNotKV is true; the list must
@@ -372,6 +372,12 @@ func lineComment(l string, zoneByID map[string]cloudflare.Zone, accountByID map[
 	if strings.Contains(l, "cron:") {
 		return `Cron schedule for syncing decisions (e.g., "*/5 * * * *" for every 5 minutes)`
 	}
+	if strings.Contains(l, "sync_to_list_not_kv:") {
+		return `deploys ip-lists-sync-worker.js instead of kv-sync-worker.js`
+	}
+	if strings.Contains(l, "ip_list_name:") {
+		return `required when sync_to_list_not_kv is true`
+	}
 	if strings.Contains(l, "analytics_dataset:") {
 		return `Workers Analytics Engine dataset name that the worker writes metric data points to`
 	}
@@ -485,6 +491,15 @@ func ConfigTokens(tokens string, baseConfigPath string) (string, error) {
 	// Set default cron schedule if not already set
 	if baseConfig.CloudflareConfig.DecisionsSyncWorker.Cron == "" {
 		baseConfig.CloudflareConfig.DecisionsSyncWorker.Cron = "*/5 * * * *"
+	}
+	// Surface ip_list_name as a placeholder even in KV mode (SyncToListNotKV
+	// stays false by default), purely so the operator sees both IP-list knobs
+	// together and knows they exist — DeployDecisionsSyncWorker only ever
+	// reads IPListName via SyncTarget(), which ignores it entirely while
+	// SyncToListNotKV is false, so this placeholder never reaches a deployed
+	// KV-mode worker.
+	if baseConfig.CloudflareConfig.DecisionsSyncWorker.IPListName == "" {
+		baseConfig.CloudflareConfig.DecisionsSyncWorker.IPListName = "crowdsec_prod"
 	}
 	data, err := yaml.Marshal(baseConfig)
 	if err != nil {

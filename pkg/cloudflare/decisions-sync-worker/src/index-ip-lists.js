@@ -16,7 +16,6 @@ import {
 	removeListItems,
 	replaceListItems,
 	getIpListBackoffUntil,
-	setIpListBackoff,
 	setIpListBackoffHours,
 	clearIpListBackoff,
 	incrementWarmedSyncFailCount,
@@ -29,10 +28,13 @@ import {
 	resetRequestCounts,
 } from './adapters/cloudflare-ip-lists.js';
 
-// After every startup (full-replace) tick, wait this long before the next
-// pull or any other IP-list action — win or lose, so a failing startup
-// (list lookup or PUT) can't be retried in a tight loop either.
-const IP_LIST_STARTUP_BACKOFF_HOURS = 25;
+// Fixed pause applied after every startup (full-replace) tick, win or lose —
+// so a failing startup (list lookup or PUT) can't be retried in a tight loop
+// either — and also after any 429 (rate limit/quota exceeded) from a warmed
+// or manual-resync mutation, instead of trusting Cloudflare's own
+// Retry-After value, which is typically far shorter than this and not a
+// reliable signal for this account's actual rate-limit window.
+const IP_LIST_BACKOFF_HOURS = 25;
 const USER_AGENT = 'cloudflare-list-sync-worker/v1.0.0';
 
 /**
@@ -70,8 +72,8 @@ async function syncToIpListStartup(env, decisions) {
 
 		const list = await resolveManagedList(env, listName);
 		if (!list) {
-			logger.error(`No IP List named "${listName}" found; pausing ${IP_LIST_STARTUP_BACKOFF_HOURS}h before retrying`);
-			await setIpListBackoffHours(env.CROWDSECCFBOUNCERNS, IP_LIST_STARTUP_BACKOFF_HOURS);
+			logger.error(`No IP List named "${listName}" found; pausing ${IP_LIST_BACKOFF_HOURS}h before retrying`);
+			await setIpListBackoffHours(env.CROWDSECCFBOUNCERNS, IP_LIST_BACKOFF_HOURS);
 			return false;
 		}
 
@@ -105,7 +107,7 @@ async function syncToIpListStartup(env, decisions) {
 		// Win or lose, pace the next IP-list action 25h out — a failed
 		// startup leaves WARMED_UP false, so it just retries as a startup
 		// again once the pause clears.
-		await setIpListBackoffHours(env.CROWDSECCFBOUNCERNS, IP_LIST_STARTUP_BACKOFF_HOURS);
+		await setIpListBackoffHours(env.CROWDSECCFBOUNCERNS, IP_LIST_BACKOFF_HOURS);
 		logger.info('IP list startup sync request tally', {
 			cloudflareApiRequests: requestCounts.cloudflareApi,
 			cloudflareApiByEndpoint: { ...requestCounts.cloudflareApiByEndpoint },
@@ -323,7 +325,7 @@ async function runManualResync(env) {
 
 /**
  * Shared handling for a failed IP list mutation: distinguish a rate limit
- * (which we can back off for a known duration) from anything else (which we
+ * (which we back off for a fixed duration) from anything else (which we
  * can't reliably identify, so we just stop and retry next tick).
  * @param {import('./types.js').CrowdSecEnv} env
  * @param {unknown} e
@@ -334,9 +336,14 @@ async function runManualResync(env) {
  * @returns {Promise<false>}
  */
 async function handleIpListError(env, e, what, options = {}) {
-	if (e instanceof CloudflareApiError && e.status === 429 && e.retryAfterSeconds !== undefined) {
-		logger.warn(`Rate limited ${what}; backing off`, { retryAfterSeconds: e.retryAfterSeconds });
-		await setIpListBackoff(env.CROWDSECCFBOUNCERNS, e.retryAfterSeconds);
+	if (e instanceof CloudflareApiError && e.status === 429) {
+		// Cloudflare's own Retry-After is typically far shorter than what we
+		// actually want here (a 429 on this account tends to mean the whole
+		// rate-limit/quota window is blown, not just a few seconds of
+		// burst) — use the same fixed pause as a startup tick instead of
+		// trusting it.
+		logger.warn(`Rate limited ${what}; backing off ${IP_LIST_BACKOFF_HOURS}h`, { retryAfterSeconds: e.retryAfterSeconds });
+		await setIpListBackoffHours(env.CROWDSECCFBOUNCERNS, IP_LIST_BACKOFF_HOURS);
 	} else {
 		// Anything else (quota exceeded, malformed request, transient 5xx,
 		// ...) — Cloudflare doesn't give us a reliable way to tell these apart
