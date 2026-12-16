@@ -1,7 +1,7 @@
 /**
- * CrowdSec Decisions Sync Worker — IP Lists target
- * Periodically fetches security decisions from CrowdSec LAPI and syncs
- * 'ip'/'range' scoped decisions into a single Cloudflare IP List (used for L3/4 firewall-rule bouncing).
+ * CrowdSec Decisions Sync Worker to IP Lists
+ * Periodically fetches security decisions 
+ * and sync them into a single Cloudflare IP List (used for L3/4 firewall-rule bouncing).
  */
 
 import logger from './utils/logger.js';
@@ -28,12 +28,7 @@ import {
 	resetRequestCounts,
 } from './adapters/cloudflare-ip-lists.js';
 
-// Fixed pause applied after every startup (full-replace) tick, win or lose —
-// so a failing startup (list lookup or PUT) can't be retried in a tight loop
-// either — and also after any 429 (rate limit/quota exceeded) from a warmed
-// or manual-resync mutation, instead of trusting Cloudflare's own
-// Retry-After value, which is typically far shorter than this and not a
-// reliable signal for this account's actual rate-limit window.
+// Lists rate-limiting are opaque, their retryAfter is bugged, we take no chance
 const IP_LIST_BACKOFF_HOURS = 25;
 const USER_AGENT = 'cloudflare-list-sync-worker/v1.0.0';
 
@@ -48,11 +43,10 @@ async function resolveManagedList(env, name) {
 }
 
 /**
- * Startup tick: 
- *  - Always a full LAPI pull
- *  - PUT whole list (capped) into the single managed list
- *  - On success, flag warmed up + Flag a 25h backoff timer to avoid rate limiting
- *    - The warmed up sync will take over
+ * Startup sync: 
+ * Pulls the startupStatus of the decisions stream
+ * and PUT replaces it into the Cloudflare list
+ * 
  * @param {import('./types.js').CrowdSecEnv} env
  * @param {import('./types.js').DecisionStreamResponse} decisions
  * @returns {Promise<boolean>}
@@ -65,9 +59,7 @@ async function syncToIpListStartup(env, decisions) {
 	const maxItemsPerList = env.IP_LIST_MAX_ITEMS_PER_LIST ? parseInt(env.IP_LIST_MAX_ITEMS_PER_LIST, 10) : MAX_ITEMS_PER_LIST;
 
 	try {
-		// Dedupe: LAPI can emit multiple decisions for the same IP (different
-		// scenarios/origins), which would otherwise inflate the list and the
-		// truncation count for no reason.
+		// Dedupe: multiple decisions for the same IP can be emitted (different scenarios/origins)
 		const allIps = [...new Set(filterIpListScopes(decisions.new).map((d) => d.value))];
 
 		const list = await resolveManagedList(env, listName);
@@ -81,7 +73,7 @@ async function syncToIpListStartup(env, decisions) {
 		if (allIps.length > maxItemsPerList) {
 			const truncatedCount = allIps.length - maxItemsPerList;
 			logger.error(
-				`Active decisions (${allIps.length}) exceed IP_LIST_MAX_ITEMS_PER_LIST (${maxItemsPerList}); truncating — ${truncatedCount} IP(s) will NOT be in list ${list.name} this tick`,
+				`Active decisions (${allIps.length}) exceed IP_LIST_MAX_ITEMS_PER_LIST (${maxItemsPerList}); truncating ${truncatedCount} IP(s)`,
 				{ list: list.name, totalDecisions: allIps.length, maxItemsPerList, truncatedCount }
 			);
 			ipsToPush = allIps.slice(0, maxItemsPerList);
@@ -337,18 +329,17 @@ async function runManualResync(env) {
  */
 async function handleIpListError(env, e, what, options = {}) {
 	if (e instanceof CloudflareApiError && e.status === 429) {
-		// Cloudflare's own Retry-After is typically far shorter than what we
-		// actually want here (a 429 on this account tends to mean the whole
-		// rate-limit/quota window is blown, not just a few seconds of
-		// burst) — use the same fixed pause as a startup tick instead of
-		// trusting it.
-		logger.warn(`Rate limited ${what}; backing off ${IP_LIST_BACKOFF_HOURS}h`, { retryAfterSeconds: e.retryAfterSeconds });
+		// Cloudflare's own Retry-After is not reliable
+		// We wait more just to be sure
+		// https://developers.cloudflare.com/waf/tools/lists/lists-api/
+		logger.warn(`Rate limited ${what}; backing off ${IP_LIST_BACKOFF_HOURS}h`, {
+			retryAfterSeconds: e.retryAfterSeconds,
+			status: e.status,
+			body: e.body,
+		});
 		await setIpListBackoffHours(env.CROWDSECCFBOUNCERNS, IP_LIST_BACKOFF_HOURS);
 	} else {
-		// Anything else (quota exceeded, malformed request, transient 5xx,
-		// ...) — Cloudflare doesn't give us a reliable way to tell these apart
-		// from the response alone, so stop for this run and retry next sync
-		// rather than risk cascading failures.
+		// Anything else.... Cloudflare doesn't give us a reliable way to tell these apart
 		logger.error(`Failed ${what}; stopping IP list sync for this run`, {
 			error: e instanceof Error ? e.message : String(e),
 			status: e instanceof CloudflareApiError ? e.status : undefined,

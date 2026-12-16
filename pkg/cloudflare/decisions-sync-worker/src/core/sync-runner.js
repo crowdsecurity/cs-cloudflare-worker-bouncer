@@ -34,10 +34,9 @@ function validateCommonEnv(env) {
  */
 
 /**
- * Run one scheduled tick: validate env, acquire the sync lock, pull decisions
- * from LAPI, run the target-specific sync, release the lock. Swallows all
- * errors (logged, not rethrown) so a failed tick never surfaces as an
- * unhandled Worker exception.
+ * Run one scheduled tick: validate env, acquire the sync lock, pull decisions,
+ *  run the target-specific sync, release the lock. 
+ * Swallows all errors so a failed tick never surfaces as an unhandled Worker exception.
  * @param {ScheduledEvent} event
  * @param {import('../types.js').CrowdSecEnv} env
  * @param {SyncHooks} hooks

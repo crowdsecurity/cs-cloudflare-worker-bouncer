@@ -20,7 +20,7 @@ const SUPPORTED_SCOPES = ['ip', 'range', 'as', 'country'];
 
 /**
  * Check if the cache needs to be warmed up by looking for the WARMED_UP flag in KV
- * @param {KVNamespace} kvNamespace - Cloudflare KV namespace
+ * @param {KVNamespace} kvNamespace
  * @returns {Promise<boolean>} True if the cache needs to be warmed up (WARMED_UP is not exactly 'true')
  */
 export async function needWarmUp(kvNamespace) {
@@ -29,10 +29,6 @@ export async function needWarmUp(kvNamespace) {
 }
 
 /**
- * Mark the cache as warmed up. MUST only be called after a sync has fully
- * written all decisions to KV — calling it before commits a half-empty KV
- * to "warmed" state, causing the next run to do an incremental fetch that
- * never backfills the missed decisions (silent enforcement gap).
  * @param {KVNamespace} kvNamespace - Cloudflare KV namespace
  */
 export async function markAsWarmed(kvNamespace) {
@@ -41,15 +37,12 @@ export async function markAsWarmed(kvNamespace) {
 }
 
 /**
- * Try to acquire the sync lock. Returns true if acquired, false if another
- * sync is already running. Caller MUST call releaseSyncLock in a finally
- * block. The TTL is a backstop only — do not rely on it for normal release.
+ * Try to acquire the sync lock.
  *
  * NOTE: Workers KV has no atomic put-if-absent, so this is a best-effort
  * advisory lock. A small race window exists between get() and put() where
  * two near-simultaneous invocations can both observe `existing === null`
- * and both proceed. With a 5-minute cron interval it's unlikely; LAPI's
- * own rate limiting is the actual safety net against a sync storm.
+ * and both proceed. With a >5-minute cron interval it's unlikely;
  *
  * @param {KVNamespace} kvNamespace - Cloudflare KV namespace
  * @returns {Promise<boolean>} True if the lock was acquired

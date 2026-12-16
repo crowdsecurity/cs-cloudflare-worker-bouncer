@@ -368,9 +368,6 @@ export async function getIpListBackoffUntil(kvNamespace) {
 }
 
 /**
- * Record that IP list writes should not be attempted again for the given
- * number of hours — used after a startup pull's PUT (or the list lookup
- * before it) succeeds or fails, to pace how often a full-list PUT is tried.
  * @param {KVNamespace} kvNamespace
  * @param {number} hours
  */
@@ -380,8 +377,6 @@ export async function setIpListBackoffHours(kvNamespace, hours) {
 }
 
 /**
- * Clear the backoff deadline, e.g. once it has passed or a sync run
- * completes without hitting a rate limit.
  * @param {KVNamespace} kvNamespace
  */
 export async function clearIpListBackoff(kvNamespace) {
@@ -389,9 +384,6 @@ export async function clearIpListBackoff(kvNamespace) {
 }
 
 /**
- * Increment the consecutive-failure counter for syncToIpListWarmed, so an
- * operator watching KV can see how many warmed ticks in a row have failed
- * and decide whether to intervene (e.g. set SYNC_ON_NEXT_TRIGGER).
  * @param {KVNamespace} kvNamespace
  * @returns {Promise<number>} the counter's new value
  */
@@ -403,10 +395,6 @@ export async function incrementWarmedSyncFailCount(kvNamespace) {
 }
 
 /**
- * Reset the consecutive-failure counter for syncToIpListWarmed — on a
- * successful warmed sync, or at the start of a new startup cycle (win or
- * lose: a startup tick is a fresh start regardless of the previous warmed
- * failures it may be recovering from).
  * @param {KVNamespace} kvNamespace
  */
 export async function resetWarmedSyncFailCount(kvNamespace) {
@@ -414,9 +402,6 @@ export async function resetWarmedSyncFailCount(kvNamespace) {
 }
 
 /**
- * Check whether an operator has requested a one-off manual resync (read the
- * current list, diff against a full LAPI pull, apply add/remove for real)
- * on the next tick, via the SYNC_ON_NEXT_TRIGGER KV key.
  * @param {KVNamespace} kvNamespace
  * @returns {Promise<boolean>}
  */
@@ -426,9 +411,6 @@ export async function isManualResyncRequested(kvNamespace) {
 }
 
 /**
- * Clear the manual resync request. MUST be called as soon as a tick has
- * read/acted on it — win or lose — so a failed resync never gets retried in
- * a tight loop every 5 minutes without the operator asking again.
  * @param {KVNamespace} kvNamespace
  */
 export async function clearManualResyncRequest(kvNamespace) {
