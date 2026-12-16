@@ -161,6 +161,19 @@ func cleanUp(managers []*cf.CloudflareAccountManager, c context.CancelFunc, ctx 
 	}
 }
 
+// errSignalShutdown is the cause of the shutdown requested by SIGTERM or SIGINT.
+var errSignalShutdown = errors.New("signal shutdown")
+
+// shutdownError returns nil when ctx was canceled because of a termination signal,
+// which is a normal stop, and ctx.Err() for any other reason.
+func shutdownError(ctx context.Context) error {
+	if errors.Is(context.Cause(ctx), errSignalShutdown) {
+		log.Info("Received shutdown signal, exiting gracefully")
+		return nil
+	}
+	return ctx.Err()
+}
+
 func HandleSignals(ctx context.Context) error {
 	signalChan := make(chan os.Signal, 1)
 	signal.Notify(signalChan, syscall.SIGTERM, syscall.SIGINT, os.Interrupt)
@@ -168,10 +181,8 @@ func HandleSignals(ctx context.Context) error {
 	select {
 	case s := <-signalChan:
 		switch s {
-		case syscall.SIGTERM:
-			return errors.New("received SIGTERM")
-		case syscall.SIGINT:
-			return errors.New("received SIGINT")
+		case syscall.SIGTERM, syscall.SIGINT:
+			return errSignalShutdown
 		}
 	case <-ctx.Done():
 		return ctx.Err()
@@ -405,8 +416,11 @@ func Execute(opts ExecuteOptions) error {
 	for {
 		select {
 		case <-ctx.Done():
-			log.Warnf("context done: %s", ctx.Err())
-			return ctx.Err()
+			if err := shutdownError(ctx); err != nil {
+				log.Warnf("context done: %s", err)
+				return err
+			}
+			return nil
 		case streamDecision := <-csLAPI.Stream:
 			if streamDecision == nil {
 				return errors.New("stream decision is nil")
