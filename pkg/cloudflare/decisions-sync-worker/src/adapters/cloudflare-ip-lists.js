@@ -1,21 +1,10 @@
 /**
  * Cloudflare IP Lists Adapter
- * Manages membership of CrowdSec-prefixed IP Lists for L3/4 (firewall rule)
- * bouncing. List creation and the firewall rules that reference these lists
- * are provisioned by an external process — this adapter only fills/empties
- * list membership.
- *
- * Stateless: Cloudflare's own list contents are the only source of truth.
- * There is no local index of membership — a GET of the list's current items
- * is how item ids are resolved when a removal is needed.
  */
 
 import logger from '../utils/logger.js';
 
-// Tallies real requests made against the Cloudflare API this tick, broken
-// down by endpoint/purpose, so the caller can log them without every call
-// site having to track its own count. Reset at the start of each sync run
-// via resetRequestCounts.
+// Counts real requests made to the Cloudflare API for one worker's tick
 export const requestCounts = {
 	cloudflareApi: 0,
 	cloudflareApiByEndpoint: {
@@ -28,9 +17,6 @@ export const requestCounts = {
 	},
 };
 
-/**
- * Reset the per-tick request tallies. Call once at the start of a sync run.
- */
 export function resetRequestCounts() {
 	requestCounts.cloudflareApi = 0;
 	for (const key of Object.keys(requestCounts.cloudflareApiByEndpoint)) {
@@ -39,10 +25,7 @@ export function resetRequestCounts() {
 }
 
 /**
- * fetch wrapper that counts every call toward the Cloudflare API tally, both
- * overall and per calling endpoint/purpose — so a log of the total can also
- * show, e.g., that most of this tick's requests went to pollBulkOperation
- * rather than to the add/remove/replace calls themselves.
+ * fetch-wrapper that counts every call toward an API endpoint
  * @param {string} endpoint - key into requestCounts.cloudflareApiByEndpoint
  */
 async function trackedFetch(endpoint, url, init) {
@@ -54,19 +37,17 @@ async function trackedFetch(endpoint, url, init) {
 const BACKOFF_IPLIST_UNTIL_KEY = 'BACKOFF_IPLIST_UNTIL';
 const WARMED_SYNC_FAIL_COUNT_KEY = 'WARMED_SYNC_FAIL_COUNT';
 const SYNC_ON_NEXT_TRIGGER_KEY = 'SYNC_ON_NEXT_TRIGGER';
-// Operator-chosen ceiling for a single custom list (Cloudflare's large IP
-// Lists have no fixed per-list item cap; this just bounds how full we pack
-// one before refusing to add more).
+
 const MAX_ITEMS_PER_LIST = 300000;
+const MAX_LIST_ITEMS_ATTEMPTS = 3;
+
 const BULK_POLL_INTERVAL_MS = 1000;
 const BULK_POLL_TIMEOUT_MS = 120000;
 
+const EXPIRED_CURSOR_ERROR_CODE = 10027;
+
 /**
- * Error thrown by list-mutating calls on an HTTP failure, with enough detail
- * for the caller to tell a rate limit (429, with a documented Retry-After)
- * apart from anything else (quota exceeded, malformed request, transient
- * 5xx, ...), which Cloudflare does not otherwise let us distinguish from the
- * response body alone.
+ * Error thrown by list-mutating calls on an HTTP failure
  */
 export class CloudflareApiError extends Error {
 	constructor(message, { status, retryAfterSeconds, body }) {
@@ -102,10 +83,8 @@ function buildApiHeaders(apiToken) {
 }
 
 /**
- * Find the single IP List this worker manages, by its exact name. Includes
- * num_items straight from this same response — Cloudflare's own count of its
- * current membership — so callers can log/compare it without an extra
- * request.
+ * Find the single IP List this worker manages, by its exact name. 
+ * Returns name and itemCount
  * @param {string} accountId
  * @param {string} apiToken
  * @param {string} name
@@ -131,13 +110,6 @@ export async function findIpListByName(accountId, apiToken, name) {
 }
 
 /**
- * Cloudflare error code for "invalid or expired cursor" on a list-items page
- * request — the cursor is a short-lived opaque token and can expire mid-walk
- * on a large list, especially under slower/rate-limited conditions.
- */
-const EXPIRED_CURSOR_ERROR_CODE = 10027;
-
-/**
  * @param {Response} response
  * @returns {Promise<boolean>} true if the response body is Cloudflare's
  *   "invalid or expired cursor" error
@@ -152,22 +124,23 @@ async function isExpiredCursorError(response) {
 	}
 }
 
+class ExpiredCursorError extends Error {}
+
 /**
- * Page through a list's full current membership once, from the start.
+ * Retrieves all items from given list
+ * !! MAX per page supported by API is 500, DO NOT CHANGE
  * @param {string} accountId
  * @param {string} apiToken
  * @param {string} listId
  * @returns {Promise<Map<string, string>>} ip -> Cloudflare item id
  */
-async function fetchAllListItems(accountId, apiToken, listId) {
+export async function getListItems(accountId, apiToken, listId) {
 	const items = new Map();
 	let cursor = null;
 
 	do {
 		const url = new URL(`https://api.cloudflare.com/client/v4/accounts/${accountId}/rules/lists/${listId}/items`);
 		// Cloudflare's documented max per_page for this endpoint is 500;
-		// asking for more risks an inconsistent/invalid cursor rather than a
-		// clean clamp or rejection.
 		url.searchParams.set('per_page', '500');
 		if (cursor) url.searchParams.set('cursor', cursor);
 
@@ -184,56 +157,18 @@ async function fetchAllListItems(accountId, apiToken, listId) {
 			items.set(item.ip, item.id);
 		}
 
-		// Cloudflare documents this as result_info.cursors.after; keep
-		// checking the older/undocumented result_info.cursor shape too in
-		// case it's ever returned instead, since reading the wrong field
-		// would silently stop pagination after page 1 without any error.
+		// Cloudflare documents this as result_info.cursors.after; 
+		// keep checking the older/undocumented result_info.cursor too, just in case
 		cursor = data.result_info?.cursors?.after || data.result_info?.cursor || null;
 	} while (cursor);
 
 	return items;
 }
 
-class ExpiredCursorError extends Error {}
-
-// How many full from-scratch attempts to make when the cursor keeps coming
-// back invalid/expired. A single retry only covers a one-off timeout; if
-// something else is mutating the list concurrently (a manual script, an
-// overlapping worker run, ...) the cursor can be invalidated repeatedly, so
-// this gives a few tries before actually giving up.
-const MAX_LIST_ITEMS_ATTEMPTS = 3;
-
 /**
- * Page through a list's full current membership. The pagination cursor is
- * short-lived and can expire — on the very first page as well as mid-walk
- * (Cloudflare error 10027) — either from simple timeout or because another
- * process (a manual script, an overlapping run, ...) is writing to the same
- * list concurrently and invalidating it. Retries the whole walk from the
- * beginning a few times before giving up, rather than failing the whole
- * tick over a single stale cursor.
- * @param {string} accountId
- * @param {string} apiToken
- * @param {string} listId
- * @returns {Promise<Map<string, string>>} ip -> Cloudflare item id
- */
-export async function getListItems(accountId, apiToken, listId) {
-	for (let attempt = 1; attempt <= MAX_LIST_ITEMS_ATTEMPTS; attempt++) {
-		try {
-			return await fetchAllListItems(accountId, apiToken, listId);
-		} catch (e) {
-			if (!(e instanceof ExpiredCursorError) || attempt === MAX_LIST_ITEMS_ATTEMPTS) throw e;
-			logger.warn(
-				`List-items cursor expired for list ${listId} (attempt ${attempt}/${MAX_LIST_ITEMS_ATTEMPTS}); this can happen from a plain timeout or because another process is writing to the list concurrently — restarting pagination from the beginning`
-			);
-		}
-	}
-}
-
-/**
- * Append items to a list on Cloudflare without touching what's already
- * there, and poll the resulting bulk operation until it completes.
- * Cloudflare allows only one pending bulk operation per account, so callers
- * must await this before starting the next list's update.
+ * Append items to a list on Cloudflare
+ *  Poll the resulting bulk operation until it completes.
+ *  Cloudflare allows only one pending bulk operation per account.
  * @param {string} accountId
  * @param {string} apiToken
  * @param {string} listId
@@ -262,8 +197,9 @@ export async function addListItems(accountId, apiToken, listId, ips) {
 }
 
 /**
- * Remove items from a list by Cloudflare item id, and poll the resulting
- * bulk operation until it completes.
+ * Remove items from a list by Cloudflare item id
+ *  Poll the resulting bulk operation until it completes.
+ *  Cloudflare allows only one pending bulk operation per account.
  * @param {string} accountId
  * @param {string} apiToken
  * @param {string} listId
@@ -292,9 +228,9 @@ export async function removeListItems(accountId, apiToken, listId, itemIds) {
 }
 
 /**
- * PUT a list's full desired membership and wait for the resulting bulk
- * operation to complete. Used for the startup pull (full replace) and by
- * TEST_MODE.
+ * Full ip list replace
+ *  Poll the resulting bulk operation until it completes.
+ *  Cloudflare allows only one pending bulk operation per account.
  * @param {string} accountId
  * @param {string} apiToken
  * @param {string} listId
@@ -374,13 +310,6 @@ export async function getIpListBackoffUntil(kvNamespace) {
 export async function setIpListBackoffHours(kvNamespace, hours) {
 	const until = new Date(Date.now() + hours * 60 * 60 * 1000);
 	await kvNamespace.put(BACKOFF_IPLIST_UNTIL_KEY, until.toISOString());
-}
-
-/**
- * @param {KVNamespace} kvNamespace
- */
-export async function clearIpListBackoff(kvNamespace) {
-	await kvNamespace.delete(BACKOFF_IPLIST_UNTIL_KEY);
 }
 
 /**

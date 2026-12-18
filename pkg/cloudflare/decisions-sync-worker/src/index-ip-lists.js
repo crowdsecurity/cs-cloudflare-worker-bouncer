@@ -17,7 +17,6 @@ import {
 	replaceListItems,
 	getIpListBackoffUntil,
 	setIpListBackoffHours,
-	clearIpListBackoff,
 	incrementWarmedSyncFailCount,
 	resetWarmedSyncFailCount,
 	isManualResyncRequested,
@@ -92,13 +91,9 @@ async function syncToIpListStartup(env, decisions) {
 	} catch (e) {
 		return handleIpListError(env, e, 'replacing the IP list on startup');
 	} finally {
-		// A startup cycle is a fresh start regardless of outcome — any
-		// consecutive-warmed-failure streak it may be recovering from no
-		// longer applies either way.
+		// What ever happens, next tick needs to be a diff, not a full pull
 		await resetWarmedSyncFailCount(env.CROWDSECCFBOUNCERNS);
-		// Win or lose, pace the next IP-list action 25h out — a failed
-		// startup leaves WARMED_UP false, so it just retries as a startup
-		// again once the pause clears.
+		// AND we backoff for a conservative time to avoid any rate limiting after this warmup
 		await setIpListBackoffHours(env.CROWDSECCFBOUNCERNS, IP_LIST_BACKOFF_HOURS);
 		logger.info('IP list startup sync request tally', {
 			cloudflareApiRequests: requestCounts.cloudflareApi,
@@ -109,9 +104,7 @@ async function syncToIpListStartup(env, decisions) {
 
 /**
  * Warmed (incremental) tick: decisions.new/decisions.deleted are a delta.
- * Adds go via plain POST, removes via plain DELETE (never a full-replace
- * PUT) — item ids for removes are resolved by reading the list's current
- * contents first, only when there's actually something to delete.
+ * 
  * @param {import('./types.js').CrowdSecEnv} env
  * @param {import('./types.js').DecisionStreamResponse} decisions
  * @returns {Promise<boolean>}
@@ -152,11 +145,7 @@ async function syncToIpListWarmed(env, decisions) {
 			logger.warn(`${notListed} IP(s) reported as expired were not found in list ${list.name}; nothing to remove for them`, { list: list.name });
 		}
 
-		// Clamp adds against the list's own live size (net of this tick's
-		// removals) so a tick can never push the real list over
-		// maxItemsPerList. Anything clamped off is simply not added this
-		// tick — there's no local queue to retry it from later, so it's
-		// lost until the next startup pull picks it back up.
+		// Clamp adds against maxItemsPerList, not perfect so don't ride the line too much
 		const sizeAfterDeletes = Math.max(0, list.numItems - itemIdsToRemove.length);
 		const available = Math.max(0, maxItemsPerList - sizeAfterDeletes);
 		let ipsToAdd = newIps;
@@ -169,12 +158,9 @@ async function syncToIpListWarmed(env, decisions) {
 			ipsToAdd = ipsToAdd.slice(0, available);
 		}
 
-		// Alternate delete/add order by day parity — a diagnostic for
-		// suspected Cloudflare rate-limit starvation: if one op eats the
-		// tick's rate-limit budget (or the account's single pending-bulk-
-		// operation slot) before the other runs, the other never happens on
-		// a day where it always goes second. Alternating lets us see
-		// whether the order correlates with that pattern.
+		// Alternate delete/add order by day parity 
+		// Handling creepling Cloudflare rate-limit starvation
+		// Might not be necessary anymore // TBD
 		const performAddFirst = new Date().getUTCDate() % 2 === 0;
 		logger.info(`Updating IP list ${list.name} via add/remove...`, {
 			list: list.name,
@@ -214,7 +200,6 @@ async function syncToIpListWarmed(env, decisions) {
 			return handleIpListError(env, e, `updating IP list ${list.name} (add/remove)`, { countsAsWarmedFailure: true });
 		}
 
-		await clearIpListBackoff(env.CROWDSECCFBOUNCERNS);
 		await resetWarmedSyncFailCount(env.CROWDSECCFBOUNCERNS);
 		logger.info(`IP list ${list.name} updated successfully`, { list: list.name, added: addedCount, removed: removedCount });
 		return true;
@@ -227,13 +212,9 @@ async function syncToIpListWarmed(env, decisions) {
 }
 
 /**
- * Manual resync: triggered by an operator setting SYNC_ON_NEXT_TRIGGER=true
- * in KV. Does its own full LAPI startup pull, reads the managed list's
- * current membership, diffs the two, and applies the result for real via
- * plain add/remove (never a full-replace PUT) — unlike syncToIpListStartup,
- * this only touches what's actually different. One-off: the caller clears
- * SYNC_ON_NEXT_TRIGGER right away regardless of outcome, so this never
- * retries on its own — the operator has to ask again.
+ * Manual resync: triggered by KV entry SYNC_ON_NEXT_TRIGGER=true
+ * Full LAPI startup pull + reads the managed list's >> Diffs the two
+ * Applies the result for real via plain add/remove (not a full-replace PUT like the RESET)
  * @param {import('./types.js').CrowdSecEnv} env
  * @returns {Promise<boolean>}
  */
@@ -301,7 +282,6 @@ async function runManualResync(env) {
 			return handleIpListError(env, e, `manual resync of list ${list.name} (add/remove)`);
 		}
 
-		await clearIpListBackoff(env.CROWDSECCFBOUNCERNS);
 		await resetWarmedSyncFailCount(env.CROWDSECCFBOUNCERNS);
 		logger.info(`Manual resync of list ${list.name} completed successfully`, { list: list.name, added: addedCount, removed: removedCount });
 		return true;

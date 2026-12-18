@@ -91,7 +91,7 @@ const SUPPORTED_SCOPES = ['ip', 'range', 'as', 'country'];
 
 /**
  * Check if the cache needs to be warmed up by looking for the WARMED_UP flag in KV
- * @param {KVNamespace} kvNamespace - Cloudflare KV namespace
+ * @param {KVNamespace} kvNamespace
  * @returns {Promise<boolean>} True if the cache needs to be warmed up (WARMED_UP is not exactly 'true')
  */
 async function needWarmUp(kvNamespace) {
@@ -100,10 +100,6 @@ async function needWarmUp(kvNamespace) {
 }
 
 /**
- * Mark the cache as warmed up. MUST only be called after a sync has fully
- * written all decisions to KV — calling it before commits a half-empty KV
- * to "warmed" state, causing the next run to do an incremental fetch that
- * never backfills the missed decisions (silent enforcement gap).
  * @param {KVNamespace} kvNamespace - Cloudflare KV namespace
  */
 async function markAsWarmed(kvNamespace) {
@@ -112,15 +108,12 @@ async function markAsWarmed(kvNamespace) {
 }
 
 /**
- * Try to acquire the sync lock. Returns true if acquired, false if another
- * sync is already running. Caller MUST call releaseSyncLock in a finally
- * block. The TTL is a backstop only — do not rely on it for normal release.
+ * Try to acquire the sync lock.
  *
  * NOTE: Workers KV has no atomic put-if-absent, so this is a best-effort
  * advisory lock. A small race window exists between get() and put() where
  * two near-simultaneous invocations can both observe `existing === null`
- * and both proceed. With a 5-minute cron interval it's unlikely; LAPI's
- * own rate limiting is the actual safety net against a sync storm.
+ * and both proceed. With a >5-minute cron interval it's unlikely;
  *
  * @param {KVNamespace} kvNamespace - Cloudflare KV namespace
  * @returns {Promise<boolean>} True if the lock was acquired
@@ -364,10 +357,9 @@ function validateCommonEnv(env) {
  */
 
 /**
- * Run one scheduled tick: validate env, acquire the sync lock, pull decisions
- * from LAPI, run the target-specific sync, release the lock. Swallows all
- * errors (logged, not rethrown) so a failed tick never surfaces as an
- * unhandled Worker exception.
+ * Run one scheduled tick: validate env, acquire the sync lock, pull decisions,
+ *  run the target-specific sync, release the lock. 
+ * Swallows all errors so a failed tick never surfaces as an unhandled Worker exception.
  * @param {ScheduledEvent} event
  * @param {import('../types.js').CrowdSecEnv} env
  * @param {SyncHooks} hooks
@@ -536,22 +528,11 @@ function diffIpList(desiredIps, currentItems) {
 ;// ./src/adapters/cloudflare-ip-lists.js
 /**
  * Cloudflare IP Lists Adapter
- * Manages membership of CrowdSec-prefixed IP Lists for L3/4 (firewall rule)
- * bouncing. List creation and the firewall rules that reference these lists
- * are provisioned by an external process — this adapter only fills/empties
- * list membership.
- *
- * Stateless: Cloudflare's own list contents are the only source of truth.
- * There is no local index of membership — a GET of the list's current items
- * is how item ids are resolved when a removal is needed.
  */
 
 
 
-// Tallies real requests made against the Cloudflare API this tick, broken
-// down by endpoint/purpose, so the caller can log them without every call
-// site having to track its own count. Reset at the start of each sync run
-// via resetRequestCounts.
+// Counts real requests made to the Cloudflare API for one worker's tick
 const requestCounts = {
 	cloudflareApi: 0,
 	cloudflareApiByEndpoint: {
@@ -564,9 +545,6 @@ const requestCounts = {
 	},
 };
 
-/**
- * Reset the per-tick request tallies. Call once at the start of a sync run.
- */
 function resetRequestCounts() {
 	requestCounts.cloudflareApi = 0;
 	for (const key of Object.keys(requestCounts.cloudflareApiByEndpoint)) {
@@ -575,10 +553,7 @@ function resetRequestCounts() {
 }
 
 /**
- * fetch wrapper that counts every call toward the Cloudflare API tally, both
- * overall and per calling endpoint/purpose — so a log of the total can also
- * show, e.g., that most of this tick's requests went to pollBulkOperation
- * rather than to the add/remove/replace calls themselves.
+ * fetch-wrapper that counts every call toward an API endpoint
  * @param {string} endpoint - key into requestCounts.cloudflareApiByEndpoint
  */
 async function trackedFetch(endpoint, url, init) {
@@ -590,19 +565,17 @@ async function trackedFetch(endpoint, url, init) {
 const BACKOFF_IPLIST_UNTIL_KEY = 'BACKOFF_IPLIST_UNTIL';
 const WARMED_SYNC_FAIL_COUNT_KEY = 'WARMED_SYNC_FAIL_COUNT';
 const SYNC_ON_NEXT_TRIGGER_KEY = 'SYNC_ON_NEXT_TRIGGER';
-// Operator-chosen ceiling for a single custom list (Cloudflare's large IP
-// Lists have no fixed per-list item cap; this just bounds how full we pack
-// one before refusing to add more).
+
 const MAX_ITEMS_PER_LIST = 300000;
+const MAX_LIST_ITEMS_ATTEMPTS = 3;
+
 const BULK_POLL_INTERVAL_MS = 1000;
 const BULK_POLL_TIMEOUT_MS = 120000;
 
+const EXPIRED_CURSOR_ERROR_CODE = 10027;
+
 /**
- * Error thrown by list-mutating calls on an HTTP failure, with enough detail
- * for the caller to tell a rate limit (429, with a documented Retry-After)
- * apart from anything else (quota exceeded, malformed request, transient
- * 5xx, ...), which Cloudflare does not otherwise let us distinguish from the
- * response body alone.
+ * Error thrown by list-mutating calls on an HTTP failure
  */
 class CloudflareApiError extends Error {
 	constructor(message, { status, retryAfterSeconds, body }) {
@@ -638,10 +611,8 @@ function buildApiHeaders(apiToken) {
 }
 
 /**
- * Find the single IP List this worker manages, by its exact name. Includes
- * num_items straight from this same response — Cloudflare's own count of its
- * current membership — so callers can log/compare it without an extra
- * request.
+ * Find the single IP List this worker manages, by its exact name. 
+ * Returns name and itemCount
  * @param {string} accountId
  * @param {string} apiToken
  * @param {string} name
@@ -667,13 +638,6 @@ async function findIpListByName(accountId, apiToken, name) {
 }
 
 /**
- * Cloudflare error code for "invalid or expired cursor" on a list-items page
- * request — the cursor is a short-lived opaque token and can expire mid-walk
- * on a large list, especially under slower/rate-limited conditions.
- */
-const EXPIRED_CURSOR_ERROR_CODE = 10027;
-
-/**
  * @param {Response} response
  * @returns {Promise<boolean>} true if the response body is Cloudflare's
  *   "invalid or expired cursor" error
@@ -688,22 +652,23 @@ async function isExpiredCursorError(response) {
 	}
 }
 
+class ExpiredCursorError extends Error {}
+
 /**
- * Page through a list's full current membership once, from the start.
+ * Retrieves all items from given list
+ * !! MAX per page supported by API is 500, DO NOT CHANGE
  * @param {string} accountId
  * @param {string} apiToken
  * @param {string} listId
  * @returns {Promise<Map<string, string>>} ip -> Cloudflare item id
  */
-async function fetchAllListItems(accountId, apiToken, listId) {
+async function getListItems(accountId, apiToken, listId) {
 	const items = new Map();
 	let cursor = null;
 
 	do {
 		const url = new URL(`https://api.cloudflare.com/client/v4/accounts/${accountId}/rules/lists/${listId}/items`);
 		// Cloudflare's documented max per_page for this endpoint is 500;
-		// asking for more risks an inconsistent/invalid cursor rather than a
-		// clean clamp or rejection.
 		url.searchParams.set('per_page', '500');
 		if (cursor) url.searchParams.set('cursor', cursor);
 
@@ -720,56 +685,18 @@ async function fetchAllListItems(accountId, apiToken, listId) {
 			items.set(item.ip, item.id);
 		}
 
-		// Cloudflare documents this as result_info.cursors.after; keep
-		// checking the older/undocumented result_info.cursor shape too in
-		// case it's ever returned instead, since reading the wrong field
-		// would silently stop pagination after page 1 without any error.
+		// Cloudflare documents this as result_info.cursors.after; 
+		// keep checking the older/undocumented result_info.cursor too, just in case
 		cursor = data.result_info?.cursors?.after || data.result_info?.cursor || null;
 	} while (cursor);
 
 	return items;
 }
 
-class ExpiredCursorError extends Error {}
-
-// How many full from-scratch attempts to make when the cursor keeps coming
-// back invalid/expired. A single retry only covers a one-off timeout; if
-// something else is mutating the list concurrently (a manual script, an
-// overlapping worker run, ...) the cursor can be invalidated repeatedly, so
-// this gives a few tries before actually giving up.
-const MAX_LIST_ITEMS_ATTEMPTS = 3;
-
 /**
- * Page through a list's full current membership. The pagination cursor is
- * short-lived and can expire — on the very first page as well as mid-walk
- * (Cloudflare error 10027) — either from simple timeout or because another
- * process (a manual script, an overlapping run, ...) is writing to the same
- * list concurrently and invalidating it. Retries the whole walk from the
- * beginning a few times before giving up, rather than failing the whole
- * tick over a single stale cursor.
- * @param {string} accountId
- * @param {string} apiToken
- * @param {string} listId
- * @returns {Promise<Map<string, string>>} ip -> Cloudflare item id
- */
-async function getListItems(accountId, apiToken, listId) {
-	for (let attempt = 1; attempt <= MAX_LIST_ITEMS_ATTEMPTS; attempt++) {
-		try {
-			return await fetchAllListItems(accountId, apiToken, listId);
-		} catch (e) {
-			if (!(e instanceof ExpiredCursorError) || attempt === MAX_LIST_ITEMS_ATTEMPTS) throw e;
-			logger.warn(
-				`List-items cursor expired for list ${listId} (attempt ${attempt}/${MAX_LIST_ITEMS_ATTEMPTS}); this can happen from a plain timeout or because another process is writing to the list concurrently — restarting pagination from the beginning`
-			);
-		}
-	}
-}
-
-/**
- * Append items to a list on Cloudflare without touching what's already
- * there, and poll the resulting bulk operation until it completes.
- * Cloudflare allows only one pending bulk operation per account, so callers
- * must await this before starting the next list's update.
+ * Append items to a list on Cloudflare
+ *  Poll the resulting bulk operation until it completes.
+ *  Cloudflare allows only one pending bulk operation per account.
  * @param {string} accountId
  * @param {string} apiToken
  * @param {string} listId
@@ -798,8 +725,9 @@ async function addListItems(accountId, apiToken, listId, ips) {
 }
 
 /**
- * Remove items from a list by Cloudflare item id, and poll the resulting
- * bulk operation until it completes.
+ * Remove items from a list by Cloudflare item id
+ *  Poll the resulting bulk operation until it completes.
+ *  Cloudflare allows only one pending bulk operation per account.
  * @param {string} accountId
  * @param {string} apiToken
  * @param {string} listId
@@ -828,9 +756,9 @@ async function removeListItems(accountId, apiToken, listId, itemIds) {
 }
 
 /**
- * PUT a list's full desired membership and wait for the resulting bulk
- * operation to complete. Used for the startup pull (full replace) and by
- * TEST_MODE.
+ * Full ip list replace
+ *  Poll the resulting bulk operation until it completes.
+ *  Cloudflare allows only one pending bulk operation per account.
  * @param {string} accountId
  * @param {string} apiToken
  * @param {string} listId
@@ -904,9 +832,6 @@ async function getIpListBackoffUntil(kvNamespace) {
 }
 
 /**
- * Record that IP list writes should not be attempted again for the given
- * number of hours — used after a startup pull's PUT (or the list lookup
- * before it) succeeds or fails, to pace how often a full-list PUT is tried.
  * @param {KVNamespace} kvNamespace
  * @param {number} hours
  */
@@ -916,18 +841,6 @@ async function setIpListBackoffHours(kvNamespace, hours) {
 }
 
 /**
- * Clear the backoff deadline, e.g. once it has passed or a sync run
- * completes without hitting a rate limit.
- * @param {KVNamespace} kvNamespace
- */
-async function clearIpListBackoff(kvNamespace) {
-	await kvNamespace.delete(BACKOFF_IPLIST_UNTIL_KEY);
-}
-
-/**
- * Increment the consecutive-failure counter for syncToIpListWarmed, so an
- * operator watching KV can see how many warmed ticks in a row have failed
- * and decide whether to intervene (e.g. set SYNC_ON_NEXT_TRIGGER).
  * @param {KVNamespace} kvNamespace
  * @returns {Promise<number>} the counter's new value
  */
@@ -939,10 +852,6 @@ async function incrementWarmedSyncFailCount(kvNamespace) {
 }
 
 /**
- * Reset the consecutive-failure counter for syncToIpListWarmed — on a
- * successful warmed sync, or at the start of a new startup cycle (win or
- * lose: a startup tick is a fresh start regardless of the previous warmed
- * failures it may be recovering from).
  * @param {KVNamespace} kvNamespace
  */
 async function resetWarmedSyncFailCount(kvNamespace) {
@@ -950,9 +859,6 @@ async function resetWarmedSyncFailCount(kvNamespace) {
 }
 
 /**
- * Check whether an operator has requested a one-off manual resync (read the
- * current list, diff against a full LAPI pull, apply add/remove for real)
- * on the next tick, via the SYNC_ON_NEXT_TRIGGER KV key.
  * @param {KVNamespace} kvNamespace
  * @returns {Promise<boolean>}
  */
@@ -962,9 +868,6 @@ async function isManualResyncRequested(kvNamespace) {
 }
 
 /**
- * Clear the manual resync request. MUST be called as soon as a tick has
- * read/acted on it — win or lose — so a failed resync never gets retried in
- * a tight loop every 5 minutes without the operator asking again.
  * @param {KVNamespace} kvNamespace
  */
 async function clearManualResyncRequest(kvNamespace) {
@@ -1051,13 +954,9 @@ async function syncToIpListStartup(env, decisions) {
 	} catch (e) {
 		return handleIpListError(env, e, 'replacing the IP list on startup');
 	} finally {
-		// A startup cycle is a fresh start regardless of outcome — any
-		// consecutive-warmed-failure streak it may be recovering from no
-		// longer applies either way.
+		// What ever happens, next tick needs to be a diff, not a full pull
 		await resetWarmedSyncFailCount(env.CROWDSECCFBOUNCERNS);
-		// Win or lose, pace the next IP-list action 25h out — a failed
-		// startup leaves WARMED_UP false, so it just retries as a startup
-		// again once the pause clears.
+		// AND we backoff for a conservative time to avoid any rate limiting after this warmup
 		await setIpListBackoffHours(env.CROWDSECCFBOUNCERNS, IP_LIST_BACKOFF_HOURS);
 		logger.info('IP list startup sync request tally', {
 			cloudflareApiRequests: requestCounts.cloudflareApi,
@@ -1068,9 +967,7 @@ async function syncToIpListStartup(env, decisions) {
 
 /**
  * Warmed (incremental) tick: decisions.new/decisions.deleted are a delta.
- * Adds go via plain POST, removes via plain DELETE (never a full-replace
- * PUT) — item ids for removes are resolved by reading the list's current
- * contents first, only when there's actually something to delete.
+ * 
  * @param {import('./types.js').CrowdSecEnv} env
  * @param {import('./types.js').DecisionStreamResponse} decisions
  * @returns {Promise<boolean>}
@@ -1111,11 +1008,7 @@ async function syncToIpListWarmed(env, decisions) {
 			logger.warn(`${notListed} IP(s) reported as expired were not found in list ${list.name}; nothing to remove for them`, { list: list.name });
 		}
 
-		// Clamp adds against the list's own live size (net of this tick's
-		// removals) so a tick can never push the real list over
-		// maxItemsPerList. Anything clamped off is simply not added this
-		// tick — there's no local queue to retry it from later, so it's
-		// lost until the next startup pull picks it back up.
+		// Clamp adds against maxItemsPerList, not perfect so don't ride the line too much
 		const sizeAfterDeletes = Math.max(0, list.numItems - itemIdsToRemove.length);
 		const available = Math.max(0, maxItemsPerList - sizeAfterDeletes);
 		let ipsToAdd = newIps;
@@ -1128,12 +1021,9 @@ async function syncToIpListWarmed(env, decisions) {
 			ipsToAdd = ipsToAdd.slice(0, available);
 		}
 
-		// Alternate delete/add order by day parity — a diagnostic for
-		// suspected Cloudflare rate-limit starvation: if one op eats the
-		// tick's rate-limit budget (or the account's single pending-bulk-
-		// operation slot) before the other runs, the other never happens on
-		// a day where it always goes second. Alternating lets us see
-		// whether the order correlates with that pattern.
+		// Alternate delete/add order by day parity 
+		// Handling creepling Cloudflare rate-limit starvation
+		// Might not be necessary anymore // TBD
 		const performAddFirst = new Date().getUTCDate() % 2 === 0;
 		logger.info(`Updating IP list ${list.name} via add/remove...`, {
 			list: list.name,
@@ -1173,7 +1063,6 @@ async function syncToIpListWarmed(env, decisions) {
 			return handleIpListError(env, e, `updating IP list ${list.name} (add/remove)`, { countsAsWarmedFailure: true });
 		}
 
-		await clearIpListBackoff(env.CROWDSECCFBOUNCERNS);
 		await resetWarmedSyncFailCount(env.CROWDSECCFBOUNCERNS);
 		logger.info(`IP list ${list.name} updated successfully`, { list: list.name, added: addedCount, removed: removedCount });
 		return true;
@@ -1186,13 +1075,9 @@ async function syncToIpListWarmed(env, decisions) {
 }
 
 /**
- * Manual resync: triggered by an operator setting SYNC_ON_NEXT_TRIGGER=true
- * in KV. Does its own full LAPI startup pull, reads the managed list's
- * current membership, diffs the two, and applies the result for real via
- * plain add/remove (never a full-replace PUT) — unlike syncToIpListStartup,
- * this only touches what's actually different. One-off: the caller clears
- * SYNC_ON_NEXT_TRIGGER right away regardless of outcome, so this never
- * retries on its own — the operator has to ask again.
+ * Manual resync: triggered by KV entry SYNC_ON_NEXT_TRIGGER=true
+ * Full LAPI startup pull + reads the managed list's >> Diffs the two
+ * Applies the result for real via plain add/remove (not a full-replace PUT like the RESET)
  * @param {import('./types.js').CrowdSecEnv} env
  * @returns {Promise<boolean>}
  */
@@ -1260,7 +1145,6 @@ async function runManualResync(env) {
 			return handleIpListError(env, e, `manual resync of list ${list.name} (add/remove)`);
 		}
 
-		await clearIpListBackoff(env.CROWDSECCFBOUNCERNS);
 		await resetWarmedSyncFailCount(env.CROWDSECCFBOUNCERNS);
 		logger.info(`Manual resync of list ${list.name} completed successfully`, { list: list.name, added: addedCount, removed: removedCount });
 		return true;
@@ -1290,13 +1174,7 @@ async function handleIpListError(env, e, what, options = {}) {
 	if (e instanceof CloudflareApiError && e.status === 429) {
 		// Cloudflare's own Retry-After is not reliable
 		// We wait more just to be sure
-		//
-		// Log status/body too (not just retryAfterSeconds): a 429 covers both
-		// a short-lived rate limit and the 12h list-modification quota being
-		// exhausted (Cloudflare docs: 1,000,000 item modifications / 30,000
-		// requests per 12h) — Cloudflare doesn't expose a status code that
-		// reliably tells these apart, so the body's error code is the only
-		// way to debug which one actually happened.
+		// https://developers.cloudflare.com/waf/tools/lists/lists-api/
 		logger.warn(`Rate limited ${what}; backing off ${IP_LIST_BACKOFF_HOURS}h`, {
 			retryAfterSeconds: e.retryAfterSeconds,
 			status: e.status,
@@ -1304,10 +1182,7 @@ async function handleIpListError(env, e, what, options = {}) {
 		});
 		await setIpListBackoffHours(env.CROWDSECCFBOUNCERNS, IP_LIST_BACKOFF_HOURS);
 	} else {
-		// Anything else (quota exceeded, malformed request, transient 5xx,
-		// ...) — Cloudflare doesn't give us a reliable way to tell these apart
-		// from the response alone, so stop for this run and retry next sync
-		// rather than risk cascading failures.
+		// Anything else.... Cloudflare doesn't give us a reliable way to tell these apart
 		logger.error(`Failed ${what}; stopping IP list sync for this run`, {
 			error: e instanceof Error ? e.message : String(e),
 			status: e instanceof CloudflareApiError ? e.status : undefined,
