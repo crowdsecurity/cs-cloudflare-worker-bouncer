@@ -5,6 +5,9 @@ on:
     types:
       - released
       - prereleased
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,10 +19,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       -
+        name: Find the latest release
+        id: latest
+        if: github.event_name != 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=$(gh release view --json tagName -q .tagName)
+          echo "tag=$tag" >> $GITHUB_OUTPUT
+      -
         name: Check out the repo
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
+          ref: ${{ steps.latest.outputs.tag }}
       -
         name: Prepare
         id: prep
@@ -27,7 +41,10 @@ jobs:
           DOCKER_IMAGE=crowdsecurity/cloudflare-worker-bouncer
           GHCR_IMAGE=ghcr.io/${{ github.repository_owner }}/cloudflare-worker-bouncer
           VERSION=edge
-          if [[ $GITHUB_REF == refs/tags/* ]]; then
+          LATEST_TAG=${{ steps.latest.outputs.tag }}
+          if [[ -n $LATEST_TAG ]]; then
+            VERSION=$LATEST_TAG
+          elif [[ $GITHUB_REF == refs/tags/* ]]; then
             VERSION=${GITHUB_REF#refs/tags/}
           elif [[ $GITHUB_REF == refs/heads/* ]]; then
             VERSION=$(echo ${GITHUB_REF#refs/heads/} | sed -E 's#/+#-#g')
@@ -35,11 +52,12 @@ jobs:
             VERSION=pr-${{ github.event.number }}
           fi
           TAGS="${DOCKER_IMAGE}:${VERSION},${GHCR_IMAGE}:${VERSION}"
-          if [[  "${{ github.event_name }}" == "release" && "${{ github.event.release.prerelease }}" == "false" ]]; then
+          if [[ -n $LATEST_TAG || "${{ github.event.release.prerelease }}" == "false" ]]; then
             TAGS=$TAGS,${DOCKER_IMAGE}:latest,${GHCR_IMAGE}:latest
           fi
           echo "version=${VERSION}" >> $GITHUB_OUTPUT
           echo "tags=${TAGS}" >> $GITHUB_OUTPUT
+          echo "revision=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
           echo "created=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> $GITHUB_OUTPUT
       -
         name: Set up QEMU
@@ -49,7 +67,6 @@ jobs:
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
       -
         name: Login to DockerHub
-        if: github.event_name == 'release'
         uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
@@ -67,7 +84,7 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
-          push: ${{ github.event_name == 'release' }}
+          push: true
           tags: ${{ steps.prep.outputs.tags }}
           # Supported by golang:1.18-alpine: linux/386,linux/amd64,linux/arm/v6,linux/arm/v7,linux/arm64/v8,linux/ppc64le,linux/s390x
           # Supported by alpine: same
@@ -75,4 +92,4 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.event.repository.html_url }}
             org.opencontainers.image.created=${{ steps.prep.outputs.created }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ steps.prep.outputs.revision }}
