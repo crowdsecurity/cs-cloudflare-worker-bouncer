@@ -1658,14 +1658,23 @@ const ipaddr = __webpack_require__(640);
 
 
 
+// Match on the hostname only: the path and query string are controlled by the
+// client, and must not be able to select another zone's policy.
 const getZoneFromReqURL = (reqURL, actionsByDomain) => {
-  // loop through
-  for (const [domain] of Object.entries(actionsByDomain)) {
-    // if the request URL contains the domain, return the actions
-    if (reqURL.includes(domain)) {
-      return domain;
+  // "example.com." is a valid spelling of "example.com"
+  const hostname = new URL(reqURL).hostname.replace(/\.$/, "");
+  let bestMatch;
+  for (const domain of Object.keys(actionsByDomain)) {
+    const zone = domain.toLowerCase();
+    if (hostname !== zone && !hostname.endsWith("." + zone)) {
+      continue;
+    }
+    // Prefer the most specific zone (eg, sub.example.com over example.com)
+    if (bestMatch === undefined || domain.length > bestMatch.length) {
+      bestMatch = domain;
     }
   }
+  return bestMatch;
 };
 
 const getSupportedActionForZone = (action, actionsForDomain) => {
@@ -1867,10 +1876,11 @@ const writeToKV = async (kv, key, value) => {
         try {
           formBody = await request.clone().formData();
         } catch (e) {
-          console.error("Failed to parse form data:", e);
-          return fetch(request);
+          // Not a captcha submission: fall through and serve the captcha.
+          // Passing to origin here would let any non-form POST skip it.
+          console.log("Failed to parse form data, serving captcha:", e);
         }
-        if (formBody.get("cf-turnstile-response")) {
+        if (formBody?.get("cf-turnstile-response")) {
           console.log("Handling turnstile post");
           return await handleTurnstilePost(
             request,
