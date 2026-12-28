@@ -6,8 +6,12 @@
 
 import logger from '../utils/logger.js';
 
-const USER_AGENT = 'cloudflare-worker-bouncer/v1.0.0';
+// Fallback only — every real caller is expected to pass its own
+// entrypoint-specific User-Agent (see index-kv.js/index-ip-lists.js) so LAPI
+// request logs can tell the two compiled workers apart.
+const DEFAULT_USER_AGENT = 'cloudflare-worker-bouncer/v1.0.0';
 const WARMED_UP_KEY = 'WARMED_UP';
+const RESET_KEY = 'RESET';
 const SYNC_LOCK_KEY = 'SYNC_IN_PROGRESS';
 // TTL backstop in case a sync crashes before releaseSyncLock runs; without
 // this, a stuck lock would block every subsequent cron run.
@@ -15,20 +19,16 @@ const SYNC_LOCK_TTL_SECONDS = 300;
 const SUPPORTED_SCOPES = ['ip', 'range', 'as', 'country'];
 
 /**
- * Check if this is the first fetch by looking for the WARMED_UP flag in KV
- * @param {KVNamespace} kvNamespace - Cloudflare KV namespace
- * @returns {Promise<boolean>} True if this is the first fetch
+ * Check if the cache needs to be warmed up by looking for the WARMED_UP flag in KV
+ * @param {KVNamespace} kvNamespace
+ * @returns {Promise<boolean>} True if the cache needs to be warmed up (WARMED_UP is not exactly 'true')
  */
-export async function isFirstFetch(kvNamespace) {
+export async function needWarmUp(kvNamespace) {
 	const warmedUpFlag = await kvNamespace.get(WARMED_UP_KEY);
-	return !warmedUpFlag;
+	return warmedUpFlag !== 'true';
 }
 
 /**
- * Mark the cache as warmed up. MUST only be called after a sync has fully
- * written all decisions to KV — calling it before commits a half-empty KV
- * to "warmed" state, causing the next run to do an incremental fetch that
- * never backfills the missed decisions (silent enforcement gap).
  * @param {KVNamespace} kvNamespace - Cloudflare KV namespace
  */
 export async function markAsWarmed(kvNamespace) {
@@ -37,15 +37,12 @@ export async function markAsWarmed(kvNamespace) {
 }
 
 /**
- * Try to acquire the sync lock. Returns true if acquired, false if another
- * sync is already running. Caller MUST call releaseSyncLock in a finally
- * block. The TTL is a backstop only — do not rely on it for normal release.
+ * Try to acquire the sync lock.
  *
  * NOTE: Workers KV has no atomic put-if-absent, so this is a best-effort
  * advisory lock. A small race window exists between get() and put() where
  * two near-simultaneous invocations can both observe `existing === null`
- * and both proceed. With a 5-minute cron interval it's unlikely; LAPI's
- * own rate limiting is the actual safety net against a sync storm.
+ * and both proceed. With a >5-minute cron interval it's unlikely;
  *
  * @param {KVNamespace} kvNamespace - Cloudflare KV namespace
  * @returns {Promise<boolean>} True if the lock was acquired
@@ -65,6 +62,29 @@ export async function tryAcquireSyncLock(kvNamespace) {
  */
 export async function releaseSyncLock(kvNamespace) {
 	await kvNamespace.delete(SYNC_LOCK_KEY);
+}
+
+/**
+ * Check if reset is requested
+ * @param {KVNamespace} kvNamespace - Cloudflare KV namespace
+ * @returns {Promise<boolean>} True if RESET key exists and is set to 'true'
+ */
+export async function shouldReset(kvNamespace) {
+	try {
+		const resetValue = await kvNamespace.get(RESET_KEY);
+		return resetValue === 'true';
+	} catch (error) {
+		logger.error('Failed to check RESET key', { error: error.message });
+		return false;
+	}
+}
+
+/**
+ * Clear the RESET state in KV
+ * @param {KVNamespace} kvNamespace - Cloudflare KV namespace
+ */
+export async function clearResetFlag(kvNamespace) {
+	await kvNamespace.put(RESET_KEY, 'false');
 }
 
 /**
@@ -166,6 +186,7 @@ function normalizeAndFilterDecisions(decisions) {
  * @param {string[]} [options.scenariosContaining] - Filter by scenarios containing these strings
  * @param {string[]} [options.scenariosNotContaining] - Exclude scenarios containing these strings
  * @param {string[]} [options.origins] - Filter by decision origins
+ * @param {string} [options.userAgent] - User-Agent to identify the calling worker/entrypoint; defaults to a generic fallback
  * @returns {Promise<import('../types.js').DecisionStreamResponse>} Object with new and deleted decisions
  * @throws {Error} If the LAPI request fails
  */
@@ -180,7 +201,7 @@ export async function fetchDecisionsStream(lapiUrl, apiKey, options = {}) {
 		headers: {
 			'Content-Type': 'application/json',
 			'X-Api-Key': apiKey,
-			'User-Agent': USER_AGENT,
+			'User-Agent': options.userAgent || DEFAULT_USER_AGENT,
 		},
 	});
 
@@ -189,13 +210,13 @@ export async function fetchDecisionsStream(lapiUrl, apiKey, options = {}) {
 		throw new Error(`LAPI request failed with status ${response.status}: ${errorText}`);
 	}
 
-	// Handle HTTP 204 No Content (LAPI has no decisions - need to delete all from KV)
+	// Handle eventual HTTP 204 No Content 
+	// it used to delete all, but we don't want that anymore
 	if (response.status === 204) {
-		logger.info('LAPI returned 204 No Content: LAPI has no decisions, will clear KV');
+		logger.warn('LAPI returned 204 No Content: not doing anything');
 		return {
 			new: [],
 			deleted: [],
-			deleteAll: true, // Signal to main sync logic to reset KV and exit
 		};
 	}
 
