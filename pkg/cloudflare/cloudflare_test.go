@@ -178,6 +178,9 @@ func (*mockCFAPI) ListWorkersSecrets(_ context.Context, _ *cf.ResourceContainer,
 func (*mockCFAPI) ListZones(_ context.Context, _ ...string) ([]cf.Zone, error) {
 	return nil, nil
 }
+func (*mockCFAPI) Raw(_ context.Context, _, _ string, _ any, _ http.Header) (cf.RawResponse, error) {
+	return cf.RawResponse{}, nil
+}
 func (*mockCFAPI) RotateTurnstileWidget(_ context.Context, _ *cf.ResourceContainer, _ cf.RotateTurnstileWidgetParams) (cf.TurnstileWidget, error) {
 	return cf.TurnstileWidget{}, nil
 }

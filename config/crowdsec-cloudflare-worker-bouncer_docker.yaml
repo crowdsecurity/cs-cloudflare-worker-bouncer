@@ -20,6 +20,7 @@ cloudflare_config:
                 - captcha
               default_action: captcha # Supported Actions [captcha, ban, none]
               routes_to_protect: []
+              fail_open: false # if true, requests bypass the worker (no remediation) instead of getting an error page once the Workers free plan daily request limit is reached
               turnstile:
                 enabled: true
                 rotate_secret_key: true
