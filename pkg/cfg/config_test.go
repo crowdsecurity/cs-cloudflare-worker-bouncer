@@ -305,3 +305,31 @@ func TestAnalyticsDataset_RejectsInvalidIdentifiers(t *testing.T) {
 		})
 	}
 }
+
+func TestFailOpen_ParsesFromYAML(t *testing.T) {
+	yamlCfg := []byte(`
+cloudflare_config:
+  accounts:
+    - id: acc1
+      token: tok1
+      zones:
+        - zone_id: zone1
+          default_action: ban
+          fail_open: true
+        - zone_id: zone2
+          default_action: ban
+`)
+
+	config, err := cfg.NewConfig(bytes.NewReader(yamlCfg))
+	if err != nil {
+		t.Fatalf("NewConfig: %v", err)
+	}
+
+	zones := config.CloudflareConfig.Accounts[0].ZoneConfigs
+	if !zones[0].FailOpen {
+		t.Error("FailOpen should be true for zone1")
+	}
+	if zones[1].FailOpen {
+		t.Error("FailOpen should default to false")
+	}
+}

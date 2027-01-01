@@ -53,6 +53,7 @@ type ZoneConfig struct {
 	DefaultAction   string          `yaml:"default_action,omitempty"`
 	RoutesToProtect []string        `yaml:"routes_to_protect,omitempty"`
 	Turnstile       TurnstileConfig `yaml:"turnstile,omitempty"`
+	FailOpen        bool            `yaml:"fail_open"` // let requests bypass the worker once the Workers daily request limit is reached
 	Domain          string          `yaml:"-"`
 }
 
@@ -294,6 +295,9 @@ func lineComment(l string, zoneByID map[string]cloudflare.Zone, accountByID map[
 	}
 	if strings.Contains(l, "turnstile:") {
 		return `Turnstile must be enabled if captcha action is used.`
+	}
+	if strings.Contains(l, "fail_open:") {
+		return `if true, requests bypass the worker (no remediation) instead of getting an error page once the Workers free plan daily request limit is reached`
 	}
 	if strings.Contains(l, "kv_namespace_name:") {
 		return `KV namespace title used to create/locate the decision store; change when running multiple bouncers on the same Cloudflare account`

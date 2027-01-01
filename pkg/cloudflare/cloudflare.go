@@ -64,6 +64,7 @@ type cloudflareAPI interface {
 	ListWorkersKVNamespaces(ctx context.Context, rc *cf.ResourceContainer, params cf.ListWorkersKVNamespacesParams) ([]cf.WorkersKVNamespace, *cf.ResultInfo, error)
 	ListWorkersSecrets(ctx context.Context, rc *cf.ResourceContainer, params cf.ListWorkersSecretsParams) (cf.WorkersListSecretsResponse, error)
 	ListZones(ctx context.Context, z ...string) ([]cf.Zone, error)
+	Raw(ctx context.Context, method, endpoint string, data any, headers http.Header) (cf.RawResponse, error)
 	RotateTurnstileWidget(ctx context.Context, rc *cf.ResourceContainer, param cf.RotateTurnstileWidgetParams) (cf.TurnstileWidget, error)
 	SetWorkersSecret(ctx context.Context, rc *cf.ResourceContainer, params cf.SetWorkersSecretParams) (cf.WorkersPutSecretResponse, error)
 	UploadWorker(ctx context.Context, rc *cf.ResourceContainer, params cf.CreateWorkerParams) (cf.WorkerScriptResponse, error)
@@ -240,6 +241,56 @@ func (m *CloudflareAccountManager) enableWorkerObservability(scriptName string) 
 	return nil
 }
 
+// failOpenWorkerRoute is both the request and the response body of the route
+// creation endpoint, limited to the fields we need.
+type failOpenWorkerRoute struct {
+	Pattern              string `json:"pattern"`
+	Script               string `json:"script"`
+	RequestLimitFailOpen bool   `json:"request_limit_fail_open"`
+}
+
+// createWorkerRoute binds the worker script to a route of the zone.
+//
+// Cloudflare creates routes in "fail closed" mode. When the zone is configured
+// with fail_open, the route is created through the raw API because cloudflare-go
+// does not expose request_limit_fail_open. Cloudflare returns this field but does
+// not document it as a parameter, so check that it was actually applied.
+func (m *CloudflareAccountManager) createWorkerRoute(zone *cfg.ZoneConfig, pattern string, scriptName string) error {
+	if !zone.FailOpen {
+		resp, err := m.api.CreateWorkerRoute(m.Ctx, cf.ZoneIdentifier(zone.ID), cf.CreateWorkerRouteParams{
+			Pattern: pattern,
+			Script:  scriptName,
+		})
+		if err != nil {
+			return err
+		}
+		m.logger.Tracef("WorkerRouteResp: %+v", resp)
+		return nil
+	}
+
+	resp, err := m.api.Raw(m.Ctx, http.MethodPost, fmt.Sprintf("/zones/%s/workers/routes", zone.ID), failOpenWorkerRoute{
+		Pattern:              pattern,
+		Script:               scriptName,
+		RequestLimitFailOpen: true,
+	}, nil)
+	if err != nil {
+		return fmt.Errorf("unable to create route %s with fail_open enabled: %w", pattern, err)
+	}
+	m.logger.Tracef("WorkerRouteResp: %s", resp.Result)
+
+	// The route exists at this point: failing the deployment would remove the
+	// protection altogether, so only warn if the fail mode can't be confirmed.
+	var route failOpenWorkerRoute
+	if err := json.Unmarshal(resp.Result, &route); err != nil {
+		m.logger.Warnf("Could not verify that route %s is in fail open mode: %s", pattern, err)
+		return nil
+	}
+	if !route.RequestLimitFailOpen {
+		m.logger.Warnf("Cloudflare did not apply fail_open to route %s, please set it to fail open from the Cloudflare dashboard", pattern)
+	}
+	return nil
+}
+
 // Creates a new Cloudflare Workers KV namespace, uploads a new worker script, and binds the worker to one or more routes for
 // each zone configuration in the account. The method also creates a JSON-encoded string of supported actions for each zone
 // and binds it to the worker.
@@ -313,14 +364,9 @@ func (m *CloudflareAccountManager) DeployInfra() error {
 			zoneLogger := m.logger.WithFields(log.Fields{"zone": zone.Domain})
 			zoneLogger.Infof("Binding worker to route %s", route)
 			zg.Go(func() error {
-				workerRouteResp, err := m.api.CreateWorkerRoute(m.Ctx, cf.ZoneIdentifier(zone.ID), cf.CreateWorkerRouteParams{
-					Pattern: route,
-					Script:  worker.ID,
-				})
-				if err != nil {
+				if err := m.createWorkerRoute(zone, route, worker.ID); err != nil {
 					return err
 				}
-				zoneLogger.Tracef("WorkerRouteResp: %+v", workerRouteResp)
 				zoneLogger.Infof("Bound worker to route %s", route)
 				return nil
 			})

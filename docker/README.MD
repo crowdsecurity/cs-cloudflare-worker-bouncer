@@ -52,6 +52,7 @@ cloudflare_config:
               default_action: captcha
               routes_to_protect:
                 - '*example.com/*'
+              fail_open: false # if true, requests bypass the worker (no remediation) instead of getting an error page once the Workers free plan daily request limit is reached
               turnstile: # Turnstile must be enabled if captcha action is used.
                 enabled: true
                 rotate_secret_key: true
